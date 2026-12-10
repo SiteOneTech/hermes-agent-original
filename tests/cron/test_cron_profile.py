@@ -514,7 +514,7 @@ class TestRunOneJobRoutesExecutionAndDeliveryToJobProfile:
         from agent.secret_scope import get_secret
         from cron.jobs import _current_cron_store
         from hermes_constants import get_hermes_home
-        from tools.terminal_scope import terminal_env
+        from terminal_backends.terminal_scope import terminal_env
 
         observed[f"{phase}_home"] = str(get_hermes_home())
         observed[f"{phase}_token"] = get_secret("TELEGRAM_BOT_TOKEN")
