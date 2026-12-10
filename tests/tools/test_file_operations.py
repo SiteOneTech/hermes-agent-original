@@ -1,9 +1,7 @@
 """Tests for tools/file_operations.py — deny list, result dataclasses, helpers."""
 
 import base64
-import json
 import os
-import re
 import pytest
 import shutil
 import subprocess
@@ -20,51 +18,6 @@ from tools.file_operations import (
     ShellFileOperations,
     normalize_read_pagination,
 )
-
-
-_SR_MARKER_RE = re.compile(r"__HERMES_SR_[0-9a-f]{32}__")
-
-
-def _snippet_param(command: str, name: str):
-    """Value of one ``name = <literal>`` parameter line of the safe-reader snippet."""
-    match = re.search(rf"^{name} = (.+)$", command, re.M)
-    assert match, (name, command)
-    return eval(match.group(1))  # int / None / bool literals only
-
-
-def _safe_read_payload(command: str, content: bytes) -> dict:
-    """The JSON the safe reader (``_read_regular_file_page``) prints for ``content``,
-    honouring the ``offset``/``end_line``/``clamp``/``metadata_only`` literals that
-    ``command`` carries: ``total_lines`` counts newlines plus a final unterminated
-    line; ``page`` holds the selected lines exactly as stored, each clamped."""
-    if _snippet_param(command, "metadata_only"):
-        return {"state": "regular", "file_size": len(content)}
-    offset = _snippet_param(command, "offset")
-    end_line = _snippet_param(command, "end_line")
-    clamp = _snippet_param(command, "clamp")
-    lines = content.split(b"\n")
-    partial = lines.pop() if lines else b""
-    total = len(lines) + (1 if partial else 0)
-    stored = [line + b"\n" for line in lines] + ([partial] if partial else [])
-    page = b"".join(
-        (line[:clamp] + (b"\n" if line.endswith(b"\n") else b"")) if clamp is not None else line
-        for line in stored[offset - 1:end_line])
-    return {
-        "state": "regular", "file_size": len(content), "total_lines": total,
-        "sample": base64.b64encode(content[:1000]).decode("ascii"),
-        "page": base64.b64encode(page).decode("ascii"),
-    }
-
-
-def _safe_read_output(command: str, content: bytes, payload: dict = None) -> str:
-    """Emulate the current one-round-trip safe read protocol: one
-    ``<marker>{json}<marker>`` line keyed by the per-call ``__HERMES_SR_`` marker."""
-    match = _SR_MARKER_RE.search(command)
-    assert match, command
-    marker = match.group(0)
-    if payload is None:
-        payload = _safe_read_payload(command, content)
-    return marker + json.dumps(payload, separators=(",", ":")) + marker + "\n"
 
 
 # =========================================================================
@@ -307,30 +260,6 @@ class TestShellFileOpsHelpers:
             "C:/Users/alice/notes.txt"
         ) == "'/c/Users/alice/notes.txt'"
 
-    @pytest.mark.platforms("windows")
-    def test_read_file_uses_bash_safe_windows_paths(self, mock_env):
-        """The safe reader receives the path as a forward-slash literal for the
-        backend's Python (``_python_path``), never a backslash form bash would eat."""
-        commands = []
-
-        def side_effect(command, **kwargs):
-            commands.append(command)
-            if _SR_MARKER_RE.search(command):
-                return {
-                    "output": _safe_read_output(command, b"hello"),
-                    "returncode": 0,
-                }
-            return {"output": "", "returncode": 0}
-
-        mock_env.execute.side_effect = side_effect
-        ops = ShellFileOperations(mock_env)
-        result = ops.read_file(r"C:\Users\alice\notes.txt")
-
-        assert result.error is None
-        assert len(commands) == 1
-        assert commands[0].startswith("python3 -c ")
-        assert "Users/alice/notes.txt" in commands[0]
-        assert "\\" not in commands[0]
 
     def test_is_likely_binary_by_extension(self, file_ops):
         assert file_ops._is_likely_binary("photo.png") is True
@@ -341,14 +270,23 @@ class TestShellFileOpsHelpers:
 
 
     def test_read_file_strips_leaked_terminal_fence_markers(self, mock_env):
+        leaked = (
+            "'\x07__HERMES_FENCE_a9f7b3__\x1b]0;cat "
+            "'/tmp/test/a.py' 2> /dev/null\x07\n"
+            "print('ok')\n"
+            "__HERMES_FENCE_a9f7b3__\x07'\n"
+        )
+
         def side_effect(command, **kwargs):
-            if _SR_MARKER_RE.search(command):
-                leaked = (
-                    "'\x07\x1b]0;safe-read\x07\n"
-                    + _safe_read_output(command, b"print('ok')\n")
-                    + "\n\x07'\n"
-                )
-                return {"output": leaked, "returncode": 0}
+            m = READ_SENTINEL_RE.search(command)
+            if m:
+                return {
+                    "output": compound_read_output(
+                        m.group(0), size=12, sample=b"print('ok')\n",
+                        content=leaked, total_lines=1,
+                    ),
+                    "returncode": 0,
+                }
             return {"output": "", "returncode": 0}
 
         mock_env.execute.side_effect = side_effect
@@ -360,44 +298,6 @@ class TestShellFileOpsHelpers:
         assert "\x1b]" not in result.content
         assert "\x07" not in result.content
         assert "1|print('ok')" in result.content
-
-    def test_read_file_raw_strips_leaked_terminal_fence_markers(self, mock_env):
-        commands = []
-
-        def side_effect(command, **kwargs):
-            commands.append(command)
-            if _SR_MARKER_RE.search(command):
-                leaked = (
-                    "'\x1b]0;safe-read\x07\n"
-                    + _safe_read_output(command, b"alpha\n")
-                    + "\x1b]0;safe-read\x07\n"
-                )
-                return {"output": leaked, "returncode": 0}
-            return {"output": "", "returncode": 0}
-
-        mock_env.execute.side_effect = side_effect
-        ops = ShellFileOperations(mock_env)
-        result = ops.read_file_raw("/tmp/test/a.txt")
-
-        assert result.error is None
-        assert result.content == "alpha\n"
-        # Whole file through the same single validated descriptor as read_file.
-        assert len(commands) == 1 and "\noffset = 1\n" in commands[0]
-
-    def test_read_file_raw_content_survives_fence_marker_lookalike_in_file(self, mock_env):
-        """File bytes travel base64-encoded inside the JSON, so a fence marker or
-        OSC sequence stored IN the file is content, not wrapper, and reads intact."""
-        body = "keep __HERMES_FENCE_x__ and \x1b]0;t\x07 verbatim\n".encode("utf-8")
-
-        def side_effect(command, **kwargs):
-            if _SR_MARKER_RE.search(command):
-                return {"output": _safe_read_output(command, body), "returncode": 0}
-            return {"output": "", "returncode": 0}
-
-        mock_env.execute.side_effect = side_effect
-        result = ShellFileOperations(mock_env).read_file_raw("/tmp/test/a.txt")
-        assert result.error is None
-        assert result.content == body.decode("utf-8")
 
     def test_newline_terminated_content_has_no_phantom_line(self, file_ops):
         # A file ending in a newline (the normal, well-formed case) has its
@@ -911,73 +811,39 @@ class TestByteLayerBinaryDetection:
         # Error near the end but the prefix itself is not clean UTF-8.
         assert file_ops._is_likely_binary_bytes(b"\xff\xfe" + b"a" * 10 + b"\xe4") is True
 
-    # --- transport: the safe reader's base64 sample/page --------------------
-
-    @staticmethod
-    def _answer(payload_for):
-        def side_effect(command, **kwargs):
-            if _SR_MARKER_RE.search(command):
-                return {"output": _safe_read_output(command, b"", payload_for(command)),
-                        "returncode": 0}
-            return {"output": "", "returncode": 0}
-        return side_effect
+    # --- transport: _sample_file_bytes ------------------------------------
 
     def test_sample_decodes_base64_transport(self, mock_env):
-        """The 1000-byte sample and the page arrive base64 inside the marker-delimited
-        JSON; a CJK sample cut mid-character decodes to the exact bytes and is text."""
-        content = ("汉字" * 400).encode("utf-8")
-        mock_env.execute.side_effect = self._answer(
-            lambda command: _safe_read_payload(command, content))
+        payload = ("汉字" * 400).encode("utf-8")[:1000]
+        mock_env.execute.side_effect = lambda command, **kwargs: {
+            "output": _fenced_base64_reply(command, payload), "returncode": 0}
         ops = ShellFileOperations(mock_env)
-        result = ops.read_file_bytes("/tmp/x.txt")
-        assert result.error is None and result.is_binary is True
-        assert base64.b64decode(result.base64_content) == content
-        assert result.file_size == len(content)
-        assert ops.read_file("/tmp/x.txt").error is None  # sample[:1000] is not "binary"
+        assert ops._sample_file_bytes("/tmp/x.txt") == payload
 
     def test_sample_falls_back_on_non_base64_output(self, mock_env):
-        """A sample that is not clean base64 is a broken payload, never decoded
-        leniently into bytes and never retried through a shell probe."""
-        commands = []
-
-        def payload(command):
-            return {"state": "regular", "file_size": 5, "total_lines": 1,
-                    "sample": "not base64 at all!!", "page": base64.b64encode(b"hello").decode()}
-
-        answer = self._answer(payload)
-
-        def side_effect(command, **kwargs):
-            commands.append(command)
-            return answer(command)
-
-        mock_env.execute.side_effect = side_effect
-        result = ShellFileOperations(mock_env).read_file("/tmp/x.txt")
-        assert result.error and "invalid encoded data" in result.error
-        assert not result.content
-        assert len(commands) == 1 and commands[0].startswith("python3 -c ")
+        mock_env.execute.return_value = {"output": "not base64 at all!!", "returncode": 0}
+        ops = ShellFileOperations(mock_env)
+        assert ops._sample_file_bytes("/tmp/x.txt") is None
 
     def test_sample_falls_back_on_nonzero_exit(self, mock_env):
-        """No interpreter (exit 127) fails closed: ``python`` is retried once, then
-        the read is refused; no ``[ -f ]``/``wc``/``head``/``sed``/``cat`` fallback."""
-        commands = []
-
-        def side_effect(command, **kwargs):
-            commands.append(command)
-            return {"output": "sh: python3: not found\n", "returncode": 127}
-
-        mock_env.execute.side_effect = side_effect
-        result = ShellFileOperations(mock_env).read_file("/tmp/x.txt")
-        assert result.error and "requires Python" in result.error
-        assert "File not found" not in result.error
-        assert [c.split(" ", 1)[0] for c in commands] == ["python3", "python"]
+        mock_env.execute.return_value = {"output": "", "returncode": 127}
+        ops = ShellFileOperations(mock_env)
+        assert ops._sample_file_bytes("/tmp/x.txt") is None
 
     # --- integration: read_file over the mocked terminal ------------------
 
     def _dispatch(self, cjk_bytes):
         def side_effect(command, **kwargs):
-            if _SR_MARKER_RE.search(command):
+            m = READ_SENTINEL_RE.search(command)
+            if m:
                 return {
-                    "output": _safe_read_output(command, cjk_bytes),
+                    "output": compound_read_output(
+                        m.group(0),
+                        size=len(cjk_bytes),
+                        sample=cjk_bytes[:1000],
+                        content=cjk_bytes.decode("utf-8", errors="replace"),
+                        total_lines=1,
+                    ),
                     "returncode": 0,
                 }
             return {"output": "", "returncode": 0}

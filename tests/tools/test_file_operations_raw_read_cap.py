@@ -1,13 +1,4 @@
-"""read_file_raw's size cap and the V4A operations that must still work past it.
-
-Fork note: this module used to assert upstream's transport internals
-(``_probe_regular_file`` / ``_read_exact_bytes(max_bytes=...)``). The Zeus fork
-reads through a single validated descriptor instead (``_read_regular_file_page``:
-one ``os.open`` + ``fstat`` on THAT descriptor, then a capped scan), so a stale
-pre-read size probe — upstream's ``stale_size=True`` case — is not a state this
-architecture can reach: there is no separate probe to go stale. The cap is
-enforced inside the same descriptor read, which is what these tests assert.
-"""
+"""read_file_raw's size cap and the V4A operations that must still work past it."""
 
 import pytest
 
@@ -15,58 +6,63 @@ from terminal_backends.local import LocalEnvironment
 from tools.file_operations import ShellFileOperations
 
 
-def test_raw_read_cap_with_real_file(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stale_size", [False, True])
+def test_raw_read_cap_with_real_file(tmp_path, monkeypatch, stale_size):
     import tools.file_operations as operations
 
     monkeypatch.setattr(operations, "_RAW_READ_MAX_BYTES", 64)
     target = tmp_path / "large.log"
     target.write_text("a" * 1024, encoding="utf-8")
     ops = ShellFileOperations(LocalEnvironment(cwd=str(tmp_path)))
+    if stale_size:
+        monkeypatch.setattr(ops, "_probe_regular_file", lambda path: (1, "ok"))
     result = ops.read_file_raw(str(target))
     assert result.error and "too large" in result.error
     assert not result.content
 
 
-def test_raw_read_cap_stops_the_transfer_near_the_cap(tmp_path, monkeypatch):
-    """The cap must bound the bytes that cross the transport, not just the verdict:
-    a 64 KiB file under a 64-byte cap may not be shipped in full and then rejected."""
+def test_raw_read_cap_holds_on_the_shell_transport(tmp_path, monkeypatch):
+    """A backend without a native read (remote, sandbox) takes the base64 transport; a size probe
+    that went stale before the read must not let that whole payload through either."""
     import tools.file_operations as operations
 
     monkeypatch.setattr(operations, "_RAW_READ_MAX_BYTES", 64)
     target = tmp_path / "large.log"
     target.write_text("a" * 65536, encoding="utf-8")
     ops = ShellFileOperations(LocalEnvironment(cwd=str(tmp_path)))
+    monkeypatch.setattr(ops, "_native_read_enabled", lambda: False)
+    monkeypatch.setattr(ops, "_probe_regular_file", lambda path: (1, "ok"))
+    replies = []
+    real_exec = ops._exec
 
-    payloads = []
-    real_snippet = ops._run_python_snippet
+    def recording_exec(command, *args, **kwargs):
+        replies.append(real_exec(command, *args, **kwargs))
+        return replies[-1]
 
-    def recording_snippet(snippet, *args, **kwargs):
-        out = real_snippet(snippet, *args, **kwargs)
-        payloads.append(len(getattr(out, "stdout", "") or ""))
-        return out
-
-    monkeypatch.setattr(ops, "_run_python_snippet", recording_snippet)
+    monkeypatch.setattr(ops, "_exec", recording_exec)
     result = ops.read_file_raw(str(target))
     assert result.error and "too large" in result.error
     assert not result.content
-    # The reply carries at most a clamped sample plus the metadata line, never 64 KiB.
-    assert payloads and max(payloads) < 8192
+    assert max(len(r.stdout) for r in replies) < 4096  # the transfer stopped near the cap, not at 64 KiB
 
 
-@pytest.mark.parametrize("size", [0, 1, 63])
-def test_capped_read_still_returns_files_under_the_cap(tmp_path, monkeypatch, size):
-    import tools.file_operations as operations
-
-    monkeypatch.setattr(operations, "_RAW_READ_MAX_BYTES", 64)
-    target = tmp_path / "small.log"
-    target.write_text("a" * size, encoding="utf-8")
+@pytest.mark.parametrize("transport", ["base64", "od"])
+def test_capped_shell_read_still_returns_files_under_the_cap(tmp_path, monkeypatch, transport):
+    target = tmp_path / "small.bin"
+    target.write_bytes(bytes(range(64)))
     ops = ShellFileOperations(LocalEnvironment(cwd=str(tmp_path)))
-    result = ops.read_file_raw(str(target))
-    assert not result.error, result.error
-    assert result.content == "a" * size
+    monkeypatch.setattr(ops, "_native_read_enabled", lambda: False)
+    if transport == "od":
+        real_fenced = ops._fenced_read
+        monkeypatch.setattr(ops, "_fenced_read", lambda body, *more: real_fenced(
+            body.replace("| base64", "| __hermes_no_such_base64"), *more))
+    assert ops._read_exact_bytes(str(target), max_bytes=64) == (bytes(range(64)), None)
+    data, failed = ops._read_exact_bytes(str(target), max_bytes=63)
+    assert data is None and "too large" in failed.stdout
 
 
-def test_v4a_delete_removes_an_oversized_file(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stale_size", [False, True])
+def test_v4a_delete_removes_an_oversized_file(tmp_path, monkeypatch, stale_size):
     """Delete needs no content, so a file past the raw-read cap is still deletable."""
     import tools.file_operations as operations
     from tools.patch_parser import apply_v4a_operations, parse_v4a_patch
@@ -75,6 +71,8 @@ def test_v4a_delete_removes_an_oversized_file(tmp_path, monkeypatch):
     target = tmp_path / "large.log"
     target.write_text("a" * 1024, encoding="utf-8")
     ops = ShellFileOperations(LocalEnvironment(cwd=str(tmp_path)))
+    if stale_size:  # the cap is only found by the read itself
+        monkeypatch.setattr(ops, "_probe_regular_file", lambda path: (1, "ok"))
     operations_, err = parse_v4a_patch(f"*** Begin Patch\n*** Delete File: {target}\n*** End Patch\n")
     assert err is None
     result = apply_v4a_operations(operations_, ops)
@@ -125,6 +123,7 @@ def test_v4a_delete_reads_an_oversized_file_once(tmp_path, monkeypatch):
     target = tmp_path / "large.log"
     target.write_text("a" * 1024, encoding="utf-8")
     ops = ShellFileOperations(LocalEnvironment(cwd=str(tmp_path)))
+    monkeypatch.setattr(ops, "_probe_regular_file", lambda path: (1, "ok"))
     reads = []
     real_read = ops.read_file_raw
     monkeypatch.setattr(ops, "read_file_raw", lambda path: reads.append(path) or real_read(path))
