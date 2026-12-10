@@ -415,7 +415,7 @@ def test_launch_external_worker_for_secondary_store_scrubs_launch_credentials_wi
     """A host-wide ticker still serves secondary stores when adapter multiplexing is off."""
     import cron.scheduler as scheduler
     from agent.secret_scope import set_multiplex_active
-    from tools.process_registry import GatewayChildDispatch
+    from gateway.systemd_scope import GatewayChildDispatch
 
     launch_home = tmp_path / "launch"
     secondary_home = tmp_path / "profiles" / "secondary"
@@ -426,7 +426,7 @@ def test_launch_external_worker_for_secondary_store_scrubs_launch_credentials_wi
     monkeypatch.setenv("ANTHROPIC_API_KEY", "launch-key-must-not-reach-secondary-worker")
     monkeypatch.setattr(scheduler, "_get_hermes_home", lambda: secondary_home)
     monkeypatch.setattr(
-        "tools.process_registry.restart_safe_gateway_child_argv",
+        "gateway.systemd_scope.restart_safe_gateway_child_argv",
         lambda command, **_kwargs: GatewayChildDispatch("direct", command),
     )
     spawned, payloads, _handoff, _get = _stub_external_worker_launch(scheduler, monkeypatch)

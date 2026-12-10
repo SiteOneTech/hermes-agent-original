@@ -174,7 +174,7 @@ def test_payment_request_without_adapter_is_gracefully_unavailable(monkeypatch):
 
 
 def test_toolset_exports_sales_tools():
-    import toolsets
+    import tools.toolsets
 
     sales_tools = set(toolsets.TOOLSETS["sales"]["tools"])
 

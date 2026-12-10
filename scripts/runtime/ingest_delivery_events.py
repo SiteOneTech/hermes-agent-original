@@ -191,7 +191,7 @@ def _send_owner_notification(message: str, metadata: dict[str, Any]) -> dict[str
     ``telegram,whatsapp``.
     """
 
-    from tools.send_message_tool import send_message_tool
+    from gateway.outbound.send import send_message_tool
 
     results: list[dict[str, Any]] = []
     for target in _owner_notification_targets():

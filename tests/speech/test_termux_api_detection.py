@@ -91,7 +91,7 @@ class TestTermuxApiAppInstalledProbeLadder:
         })
         monkeypatch.setattr("tools.voice_mode.subprocess.run", run)
 
-        from tools.voice_mode import _termux_api_app_installed
+        from speech.voice.mode import _termux_api_app_installed
         assert _termux_api_app_installed() is True
 
     def test_pm_missing_then_cmd_confirms(self, monkeypatch):
@@ -107,7 +107,7 @@ class TestTermuxApiAppInstalledProbeLadder:
         })
         monkeypatch.setattr("tools.voice_mode.subprocess.run", run)
 
-        from tools.voice_mode import _termux_api_app_installed
+        from speech.voice.mode import _termux_api_app_installed
         assert _termux_api_app_installed() is True
 
     def test_pm_timeout_then_cmd_confirms(self, monkeypatch):
@@ -175,7 +175,7 @@ class TestTermuxApiAppInstalledProbeLadder:
         monkeypatch.setattr("tools.voice_mode.subprocess.run", run)
         monkeypatch.setattr("tools.voice_mode.shutil.which", lambda name: None)
 
-        from tools.voice_mode import _termux_api_app_installed
+        from speech.voice.mode import _termux_api_app_installed
         assert _termux_api_app_installed() is False
 
     def test_both_probes_clean_no_match_returns_false(self, monkeypatch):
@@ -194,7 +194,7 @@ class TestTermuxApiAppInstalledProbeLadder:
             if name == "termux-microphone-record" else None,
         )
 
-        from tools.voice_mode import _termux_api_app_installed
+        from speech.voice.mode import _termux_api_app_installed
         assert _termux_api_app_installed() is False
 
     def test_match_is_case_insensitive(self, monkeypatch):

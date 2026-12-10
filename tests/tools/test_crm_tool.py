@@ -42,7 +42,7 @@ def test_num_rejects_sql_fragments():
 
 
 def test_toolset_exports_expanded_crm_tools():
-    import toolsets
+    import tools.toolsets
 
     crm_tools = set(toolsets.TOOLSETS["crm"]["tools"])
 

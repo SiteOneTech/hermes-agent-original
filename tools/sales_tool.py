@@ -695,7 +695,7 @@ def _send_payment_link_whatsapp(args: dict[str, Any], payment_url: str, invoice:
         f"Tu link de pago para la factura {args.get('invoice_id') or (invoice or {}).get('invoice_id') or ''} "
         f"por {currency} {float(amount or 0):,.2f} está listo: {payment_url}"
     ).strip()
-    from tools.send_message_tool import send_message_tool
+    from gateway.outbound.send import send_message_tool
     raw = send_message_tool({"action": "send", "target": target, "message": message})
     try:
         return json.loads(raw)

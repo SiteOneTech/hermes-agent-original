@@ -506,7 +506,7 @@ def _time_benign_segments(count):
 
 
 def test_command_start_reconstruction_copies_each_input_span_once(monkeypatch):
-    import tools.approval_detection as approval_detection
+    import approval.detection.patterns as approval_detection
 
     class SliceCountingString(str):
         sliced_characters = 0

@@ -3,7 +3,7 @@
 
 def test_coding_posture_keeps_legacy_todo_after_homeassistant_left_core():
     """Home Assistant is catalog-owned; coding still accepts the legacy todo alias."""
-    from toolsets import TOOLSETS
+    from tools.toolsets import TOOLSETS
 
     coding_tools = TOOLSETS["coding"]["tools"]
     assert "todo" in coding_tools

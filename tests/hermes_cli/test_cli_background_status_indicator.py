@@ -143,7 +143,7 @@ def test_snapshot_counts_live_background_processes(monkeypatch):
 def test_snapshot_safe_when_process_registry_raises(monkeypatch):
     """If count_running() raises the snapshot stays at 0; no propagate."""
     cli_obj = _make_cli()
-    import tools.process_registry as pr_mod
+    import terminal_backends.process_registry as pr_mod
 
     class _BoomRegistry:
         def count_running(self):

@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from hermes_constants import get_hermes_home
-from tools.environments.local import hermes_subprocess_env
+from terminal_backends.local import hermes_subprocess_env
 from tools.registry import registry, tool_error
 
 

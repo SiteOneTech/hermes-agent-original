@@ -1,6 +1,6 @@
 from hermes_cli import agent_core_sql
 from scripts import agent_core_db, agent_core_roles
-import toolsets
+import tools.toolsets
 
 
 def test_signature_module_is_in_agent_core_migration_runner():

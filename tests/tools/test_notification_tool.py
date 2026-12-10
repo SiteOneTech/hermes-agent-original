@@ -61,7 +61,7 @@ def test_notification_email_send_handler_returns_adapter_result(monkeypatch):
 
 
 def test_toolset_exports_notification_tools():
-    import toolsets
+    import tools.toolsets
 
     notification_tools = set(toolsets.TOOLSETS["notifications"]["tools"])
 

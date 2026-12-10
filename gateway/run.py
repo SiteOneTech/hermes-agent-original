@@ -979,7 +979,7 @@ def _warm_turn_machinery_sync() -> int:
     try:
         # STT is lazy too (local Whisper loads its weights on first use), so a cold first voice
         # note would otherwise pay the model load mid-turn.
-        from tools.transcription_tools import warmup_stt_backend
+        from speech.transcription.transcriber import warmup_stt_backend
 
         warmup_stt_backend()
     except Exception as exc:

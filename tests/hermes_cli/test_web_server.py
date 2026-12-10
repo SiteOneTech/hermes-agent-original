@@ -7999,7 +7999,7 @@ class TestNewEndpoints:
 
     def test_toolsets_list_matches_cli_enabled_state(self, monkeypatch):
         from hermes_cli import tools_config
-        import toolsets as toolsets_module
+        import tools.toolsets as toolsets_module
         from hermes_cli import web_server
         from hermes_cli.nous_subscription import NousSubscriptionFeatures
 

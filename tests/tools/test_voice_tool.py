@@ -40,7 +40,7 @@ def test_metadata_merges_generic_context_without_mutating_input():
 
 
 def test_toolset_exports_voice_tools():
-    import toolsets
+    import tools.toolsets
 
     voice_tools = set(toolsets.TOOLSETS["voice"]["tools"])
 

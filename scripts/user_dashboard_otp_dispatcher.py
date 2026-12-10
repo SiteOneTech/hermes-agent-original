@@ -52,7 +52,7 @@ def load_runtime_secrets_env() -> None:
 load_runtime_secrets_env()
 
 from tools import notification_tool
-from tools.send_message_tool import send_message_tool
+from gateway.outbound.send import send_message_tool
 
 OTP_RE = re.compile(r"\b(\d{6})\b")
 
