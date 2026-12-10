@@ -224,6 +224,28 @@ def _copy_bounded_member(extracted, target: Path, member: tarfile.TarInfo, total
 
 
 def safe_extract_targz(archive: Path, destination: Path, *, allow_symlinks: bool = False) -> None:
+    """Extract ``archive`` into ``destination`` without path escapes or a partial tree.
+
+    Everything lands in a private staging directory first: a malformed archive leaves the
+    destination exactly as it was (the fork's guarantee) while the caller may still pass a
+    fresh empty directory, which is replaced atomically.
+    """
+    parent = destination.parent if destination.parent.exists() else destination
+    staging = Path(tempfile.mkdtemp(prefix=".archive-extract-", dir=parent))
+    try:
+        _extract_into(archive, staging, allow_symlinks=allow_symlinks)
+        if not destination.exists():
+            staging.replace(destination)
+        elif destination.is_dir() and not any(destination.iterdir()):
+            destination.rmdir()
+            staging.replace(destination)
+        else:
+            shutil.copytree(staging, destination, dirs_exist_ok=True)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def _extract_into(archive: Path, destination: Path, *, allow_symlinks: bool = False) -> None:
     """Extract ``archive`` into ``destination`` without path escapes.
 
     Directories and regular files are extracted as-is. With ``allow_symlinks`` a symlink is
@@ -265,10 +287,15 @@ def archive_root_dirs(archive: Path) -> set[str]:
     Inspecting before extraction lets the caller resolve the target name (and refuse a malformed
     archive) without first mutating a live tree.
     """
+    roots: set[str] = set()
     with tarfile.open(archive, "r:gz") as tf:
-        return {parts[0] for member in tf.getmembers()
-                for parts in [normalize_archive_parts(member.name)]
-                if len(parts) > 1 or member.isdir()}
+        for count, member in enumerate(tf, start=1):
+            if count > MAX_ARCHIVE_MEMBERS:
+                raise ValueError(f"Archive has too many members (limit: {MAX_ARCHIVE_MEMBERS})")
+            parts = normalize_archive_parts(member.name)
+            if len(parts) > 1 or member.isdir():
+                roots.add(parts[0])
+    return roots
 
 
 def copy_regular_files(src: Path, dst: Path) -> int:

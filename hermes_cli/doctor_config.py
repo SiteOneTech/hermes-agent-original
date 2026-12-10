@@ -18,6 +18,33 @@ def _runtime_secrets_path():
     return HERMES_HOME / "runtime-secrets.env"
 
 
+# Optional integrations: keys that unlock a tool rather than a provider, so a missing one warns but is
+# never a doctor issue. The source suffix names the secret manager a key came from (see #env_loader).
+_INTEGRATION_KEYS: tuple[tuple[str, str], ...] = (
+    ("Tavily (web search)", "TAVILY_API_KEY"),
+    ("ElevenLabs (TTS)", "ELEVENLABS_API_KEY"),
+    ("FAL (image/video gen)", "FAL_KEY"),
+    ("Honcho (memory plugin)", "HONCHO_API_KEY"),
+    ("GitHub (skills hub)", "GITHUB_TOKEN"),
+)
+
+
+@doctor_check()
+def _check_integration_api_keys(should_fix: bool, f: Finding) -> None:
+    """Per-integration key rows, each labelled with the secret source that supplied it."""
+    from hermes_cli.config import get_env_value
+    from hermes_cli.doctor import _DHH
+    from hermes_cli.env_loader import format_secret_source_suffix
+    for label, env_var in _INTEGRATION_KEYS:
+        if get_env_value(env_var) or os.environ.get(env_var, ""):
+            check_ok(label, f"(configured{format_secret_source_suffix(env_var)})")
+        else:
+            check_warn(label, "(not configured)")
+    if _runtime_secrets_path().exists():
+        check_ok("Infisical runtime secrets file", f"({_DHH}/runtime-secrets.env)")
+    else:
+        check_info(f"Infisical runtime secrets file (not present — optional {_DHH}/runtime-secrets.env)")
+
 # Legacy config keys still read for back-compat: warn-only with the modern replacement, never auto-migrated
 # (migrations live in config.py). (section, key, replacement)
 _DEPRECATED_CONFIG_KEYS: tuple[tuple[str, str, str], ...] = (
