@@ -34,7 +34,7 @@ Scope: every first-party ``.py .sh .ts .tsx .js .mjs .cjs .md .mdx .txt .yaml .y
 file except tests (``tests/``, ``tests-js/``, ``__tests__/``, ``e2e/``, ``test_*.py``,
 ``*.test.ts`` ...), ``evals/``, CI workflows (``.github/`` runs on Linux runners), container
 build files (``Dockerfile*``, ``docker/``), generated lockfiles and the translated docs mirror
-(``website/i18n/``, regenerated from the English source).
+(``apps/docs/content/zh-Hans/``, regenerated from the English source).
 
 Run: python scripts/check_no_tmp_literals.py [--all] [--print-baseline] [paths...]
   --all              ignore ``_BASELINE`` and report every hit (burn-down view)
@@ -70,8 +70,14 @@ SKIP_DIRS = {
 }
 # Pruned only directly under the repo root.
 ROOT_SKIP_DIRS = {".github"}
-# Pruned as repo-relative paths.
-SKIP_REL_DIRS = {Path("website/i18n"), Path("website/build"), Path("website/node_modules")}
+# Pruned as repo-relative paths. The zh-Hans content is regenerated from the
+# English source; the docs app's Next export/cache dirs only exist after a
+# local build ("build"/"dist" names are pruned above already).
+SKIP_REL_DIRS = {
+    Path("apps/docs/content/zh-Hans"),
+    Path("apps/docs/out"),
+    Path("apps/docs/.next"),
+}
 
 SKIP_FILE_NAMES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "uv.lock", "poetry.lock"}
 SKIP_FILE_PATTERNS = (
@@ -164,18 +170,27 @@ def _skip_file(path: Path) -> bool:
     return any(p.search(path.name) for p in SKIP_FILE_PATTERNS)
 
 
+def _git_z_paths(root: Path, *args: str) -> list[str] | None:
+    """Paths from a NUL-delimited git listing, or None when git fails. Read as bytes: text mode
+    applies universal newlines even to ``-z`` output, rewriting a CR inside a filename."""
+    proc = subprocess.run(
+        ["git", "-C", str(root), *args],
+        capture_output=True, stdin=subprocess.DEVNULL, timeout=120, check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    return [r.decode("utf-8", errors="surrogateescape") for r in proc.stdout.split(b"\0") if r]
+
+
 def _git_ignored(root: Path) -> set[Path]:
     """Ignored/untracked-by-.gitignore paths (runner artifacts such as ``test_durations.json``)
     are build products, not sources; a scan that reads them fails on whatever the last test
     run wrote. Empty when *root* is not a git checkout."""
     try:
-        out = subprocess.run(
-            ["git", "-C", str(root), "ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
-            capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL,
-        ).stdout
-    except (OSError, subprocess.CalledProcessError):
+        rels = _git_z_paths(root, "ls-files", "--others", "--ignored", "--exclude-standard", "-z")
+    except OSError:
         return set()
-    return {root / rel for rel in out.split("\0") if rel}
+    return {root / rel for rel in rels or ()}
 
 
 def iter_files(root: Path | None = None):
@@ -194,14 +209,46 @@ def iter_files(root: Path | None = None):
                 yield path
 
 
+def _is_excluded_rel(rel: Path) -> bool:
+    parts = rel.parts
+    if not parts:
+        return True
+    if parts[0] in ROOT_SKIP_DIRS:
+        return True
+    if any(part in SKIP_DIRS for part in parts[:-1]):
+        return True
+    for skip in SKIP_REL_DIRS:
+        if rel == skip or skip in rel.parents:
+            return True
+    return False
+
+
+def _changed_files(root: Path, base: str) -> list[Path] | None:
+    """Added/modified/renamed/type-changed files relative to *base*, or None to fail open."""
+    rels = _git_z_paths(root, "diff", "--name-only", "--diff-filter=ACMRT", "-z", base, "HEAD")
+    if rels is None:
+        return None
+    if "scripts/check_no_tmp_literals.py" in rels:
+        return None
+    selected: list[Path] = []
+    for rel_str in rels:
+        rel = Path(rel_str)
+        if _is_excluded_rel(rel):
+            continue
+        full = root / rel
+        if full.is_file() and not full.is_symlink() and not _skip_file(full):
+            selected.append(full)
+    return selected
+
+
 def scan(paths=None, root: Path | None = None) -> dict[str, list[tuple[int, str]]]:
     """Repo-relative POSIX path -> [(lineno, line)] for every file with at least one hit."""
     root = (root or ROOT).resolve()
     hits: dict[str, list[tuple[int, str]]] = {}
-    files = list(paths) if paths else list(iter_files(root))
+    files = list(paths) if paths is not None else list(iter_files(root))
     for path in files:
         path = Path(path).resolve()
-        if paths and _skip_file(path):
+        if paths is not None and _skip_file(path):
             continue
         try:
             text = path.read_text(encoding="utf-8-sig", errors="ignore")
@@ -221,70 +268,7 @@ def scan(paths=None, root: Path | None = None) -> dict[str, list[tuple[int, str]
 # Burn-down list: fix or mark, then delete the entry. Regenerate with --print-baseline.
 _BASELINE: dict[str, int] = {
     # a tree listing inside a fenced code block; an inline marker would render on the page
-    "factory/projects/factory-runtime-evolution/QA_REPORT.md": 1,
-    "factory/projects/funnel-core-crm-workflow/R0_NOTION_TRACKER_RECONCILIATION.md": 4,
-    "factory/projects/funnel-core-crm-workflow/notion_tracker_evidence.json": 3,
-    "factory/projects/zeus-alpha-research-ledger-core/DOCUMENTATION_INDEX.md": 65,
-    "factory/projects/zeus-alpha-research-ledger-core/G1_REVIEW.md": 13,
-    "factory/projects/zeus-alpha-research-ledger-core/QA_GATES.md": 26,
-    "factory/projects/zeus-alpha-research-ledger-core/R2AI_R2_NON_DESTRUCTIVE_CURRENT_ORIGIN_G1_RECOVERY.md": 4,
-    "factory/projects/zeus-alpha-research-ledger-core/R2AI_R5_CURRENT_ORIGIN_EXACT_SHA_ASSIGNED_BRANCH_DELIVERY_EVIDENCE_REWORK.md": 4,
-    "factory/projects/zeus-alpha-research-ledger-core/R2AM_STALE_PRIMARY_FACTORY_TICK_SOURCE_RESOLUTION_REPAIR.md": 1,
-    "factory/projects/zeus-alpha-research-ledger-core/R2AP_CURRENT_ORIGIN_G1_DOCUMENT_VALIDATION_RECOVERY.md": 2,
-    "factory/projects/zeus-alpha-research-ledger-core/R2AP_PR72_RESIDUAL_G1_TASK_METADATA_RECONCILIATION.md": 7,
-    "factory/projects/zeus-alpha-research-ledger-core/R2AS_R2_INDEPENDENT_EXACT_SHA_G1_SOURCE_SELECTION_REVIEW.md": 4,
-    "factory/projects/zeus-alpha-research-ledger-core/R2AT_CURRENT_ORIGIN_G1_DOCUMENTATION_VALIDATION_REWORK.md": 2,
-    "factory/projects/zeus-alpha-research-ledger-core/R2AU_CURRENT_ORIGIN_G1_DOCUMENT_STATUS_PROJECTION_REPAIR.md": 2,
-    "factory/projects/zeus-alpha-research-ledger-core/R2AX_CURRENT_ORIGIN_FACTORY_CLI_G1_RECOVERY_DISPATCH.md": 2,
-    "factory/projects/zeus-alpha-research-ledger-core/R2AZ_NON_DESTRUCTIVE_CURRENT_BASE_G1_EVIDENCE_RECOVERY.md": 5,
-    "factory/projects/zeus-alpha-research-ledger-core/R2BA_CURRENT_BASE_G1_INDEPENDENT_REVIEW_AND_REVIEW_STATE_REPAIR.md": 1,
-    "factory/projects/zeus-alpha-research-ledger-core/R2BB_CURRENT_BASE_G1_STATUS_PROJECTION_PR63_EVIDENCE_RECOVERY.md": 3,
-    "factory/projects/zeus-alpha-research-ledger-core/R2BJ_BOUNDED_CANONICAL_G1_DOCUMENTATION_INDEX_RECOVERY.md": 4,
-    "factory/projects/zeus-alpha-research-ledger-core/R2BL_NON_DESTRUCTIVE_CANONICAL_G1_EVIDENCE_REPAIR.md": 3,
-    "factory/projects/zeus-alpha-research-ledger-core/R2BM_CANONICAL_G1_DOCS_GATE_SOURCE_ROOT_RECOVERY.md": 6,
-    "factory/projects/zeus-alpha-research-ledger-core/R2BN_CANONICAL_G1_REVIEW_STATE_SOURCE_ROOT_REPAIR.md": 4,
-    "factory/projects/zeus-alpha-research-ledger-core/R2C5_INDEPENDENT_CURRENT_BASE_G1_REVIEW.md": 1,
-    "factory/projects/zeus-alpha-research-ledger-core/R2CL_CANONICAL_G1_STALE_PRIMARY_CHECKOUT_CONTROL_PLANE_RECOVERY.md": 10,
-    "factory/projects/zeus-alpha-research-ledger-core/R2CM_G1_REVIEW_STATE_PROVENANCE_REPAIR.md": 12,
-    "factory/projects/zeus-alpha-research-ledger-core/R2CN_BOUNDED_CANONICAL_G1_DOCS_GATE_AND_PR_PROVENANCE_REPAIR.md": 9,
-    "factory/projects/zeus-alpha-research-ledger-core/R2CT_BOUNDED_CANONICAL_G1_DOCUMENTATION_VALIDATION_PR_FIRST_RECOVERY.md": 2,
-    "factory/projects/zeus-alpha-research-ledger-core/R2CV_CURRENT_ORIGIN_G1_DOCUMENTATION_VALIDATION_RECOVERY.md": 6,
-    "factory/projects/zeus-alpha-research-ledger-core/R2CX_CURRENT_ORIGIN_DOCUMENTATION_INDEX_REVIEWED_STATE_REPAIR.md": 5,
-    "factory/projects/zeus-alpha-research-ledger-core/R2CY_R2_G1_REVIEW_ROUTE_RECOVERY.md": 3,
-    "factory/projects/zeus-alpha-research-ledger-core/R2CY_R3_DOCS_FIRST_G1_EXACT_SHA_REVIEW_DISPATCH_RECOVERY.md": 1,
-    "factory/projects/zeus-alpha-research-ledger-core/R2CY_R3_SUCCESSOR_CURRENT_BASE_R2DA_DISPATCH_REPAIR.md": 2,
-    "factory/projects/zeus-alpha-research-ledger-core/R2CY_R3_SUCCESSOR_INTEGRATE_R2DA_FAIL_CLOSED_READBACK.md": 2,
-    "factory/projects/zeus-alpha-research-ledger-core/R2CY_R5_FAIL_CLOSED_PRIMARY_RUNTIME_AND_TERMINALIZATION_RECOVERY.md": 6,
-    "factory/projects/zeus-alpha-research-ledger-core/R2CY_R6_FRESH_G1_SOURCE_ROOT_FRONTMATTER_READBACK_REPAIR.md": 5,
-    "factory/projects/zeus-alpha-research-ledger-core/R2D1_CURRENT_BASE_EXPLICIT_G1_VALIDATION_GATE_DISPATCH_RECOVERY.md": 1,
-    "factory/projects/zeus-alpha-research-ledger-core/R2D6_REPAIR_RECURRENT_G1_RECOVERY_SELF_DENIAL.md": 3,
-    "factory/projects/zeus-alpha-research-ledger-core/R2DB_CURRENT_ORIGIN_G1_REVIEWED_STATE_PR_RECOVERY.md": 5,
-    "factory/projects/zeus-alpha-research-ledger-core/R2DC_BOUNDED_G1_REVIEWED_STATE_RECOVERY.md": 5,
-    "factory/projects/zeus-alpha-research-ledger-core/R2DC_FAIL_CLOSED_FALSE_G1_REVIEW_TERMINALIZATION_RECOVERY.md": 1,
-    "factory/projects/zeus-alpha-research-ledger-core/R2DF_R16_RECOVER_EXPIRED_QUEUED_R15_G1_DISPATCH.md": 2,
-    "factory/projects/zeus-alpha-research-ledger-core/R2DF_R1_DOCS_FIRST_G1_RECOVERY_DISPATCH_ROUTING_REPAIR.md": 2,
-    "factory/projects/zeus-alpha-research-ledger-core/R2DF_R43_G1_RECOVERY_SELECTION_STARVATION_REPAIR.md": 2,
-    "factory/projects/zeus-alpha-research-ledger-core/R2DF_R45_STALE_CANONICAL_FACTORY_CLI_BOOTSTRAP_REPAIR.md": 4,
-    "factory/projects/zeus-alpha-research-ledger-core/R2DF_R47_ISOLATED_R44_SCHEDULER_FIX_PR_RECOVERY.md": 2,
-    "factory/projects/zeus-alpha-research-ledger-core/R2DF_R48_CURRENT_ORIGIN_R47_CLEAN_WORKTREE_PR_PROVENANCE_RECOVERY.md": 2,
-    "factory/projects/zeus-alpha-research-ledger-core/R2DF_R5_FAIL_CLOSED_REVIEW_TERMINALIZATION_RECOVERY.md": 2,
-    "factory/projects/zeus-alpha-research-ledger-core/R2DF_R7_INDEPENDENT_EXACT_SHA_G1_SOURCE_ROOT_REVIEW.md": 10,
-    "factory/projects/zeus-alpha-research-ledger-core/R2DF_R8_CURRENT_BASE_DOCS_FIRST_DISPATCH_RECOVERY.md": 2,
-    "factory/projects/zeus-alpha-research-ledger-core/R2DG_BOUNDED_G1_EXACT_SHA_INDEPENDENT_REVIEW_RECOVERY.md": 3,
-    "factory/projects/zeus-alpha-research-ledger-core/R2DH_DOCS_FIRST_CURRENT_BASE_G1_REVIEW_STATE_DISPATCH_RECOVERY.md": 3,
-    "factory/projects/zeus-alpha-research-ledger-core/R2DI_DOCS_FIRST_FAIL_CLOSED_REVIEW_TERMINALIZATION_AND_DISPATCH_REPAIR.md": 2,
-    "factory/projects/zeus-alpha-research-ledger-core/R2DL_G1_DOCUMENTATION_DISPATCH_VALIDATOR_RECOVERY.md": 2,
-    "factory/projects/zeus-alpha-research-ledger-core/R2EA_DOCS_FIRST_STALE_RUNTIME_DISPATCH_PROVENANCE_REPAIR.md": 2,
-    "factory/projects/zeus-alpha-research-ledger-core/R2U_CANONICAL_G1_DOCUMENT_STATUS_PREFLIGHT_REPAIR.md": 1,
-    "factory/projects/zeus-alpha-research-ledger-core/R6_SOURCE_INCREMENT_INTEGRATION_RECONCILIATION.md": 22,
-    "factory/projects/zeus-alpha-research-ledger-core/SECURITY_GATES.md": 2,
-    "factory/projects/zeus-alpha-research-ledger-core/TASK_GRAPH.md": 31,
-    "factory/projects/zeus-alpha-research-ledger-core/TRACKER.md": 37,
-    "factory/projects/zeus-signature-core-refactor-hotfix/QUALITY_REVIEW.md": 1,
-    "optional-skills/media/video-intel-pipeline/SKILL.md": 9,
-    "scripts/runtime/publish_delivery_sandbox.py": 1,
-    "skills/devops/kanban-worker/SKILL.md": 1,
-    "website/docs/getting-started/nix-setup.md": 1,
+    "apps/docs/content/en/getting-started/nix-setup.md": 1,
 }
 
 
@@ -296,12 +280,19 @@ def _format_baseline(hits: dict[str, list]) -> str:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     ap.add_argument("paths", nargs="*", help="files to check (default: whole repo)")
+    ap.add_argument("--base", help="only check files added/modified since this git revision (fails open on guard edits)")
     ap.add_argument("--all", action="store_true", help="ignore _BASELINE; report every hit")
     ap.add_argument("--print-baseline", action="store_true", help="print a _BASELINE for the current tree")
     ap.add_argument("--strict-baseline", action="store_true", help="also fail when _BASELINE overstates a file")
     args = ap.parse_args(argv)
 
-    hits = scan(args.paths or None)
+    scoped_paths: list[Path] | None = None
+    if args.paths:
+        scoped_paths = [Path(p) for p in args.paths]
+    elif args.base:
+        scoped_paths = _changed_files(ROOT.resolve(), args.base)
+
+    hits = scan(scoped_paths)
     if args.print_baseline:
         print(_format_baseline(hits))
         return 0
@@ -320,9 +311,10 @@ def main(argv: list[str] | None = None) -> int:
         for lineno, line in found:
             total += 1
             problems.append(f"{rel}:{lineno}: {line.strip()[:160]}")
-    for rel in sorted(baseline):
-        if rel not in hits:
-            advisories.append(f"{rel}: listed in _BASELINE but clean (or gone)")
+    if scoped_paths is None:
+        for rel in sorted(baseline):
+            if rel not in hits:
+                advisories.append(f"{rel}: listed in _BASELINE but clean (or gone)")
     if advisories:
         print("advisory — _BASELINE in scripts/check_no_tmp_literals.py is stale; regenerate it with "
               "--print-baseline (fewer hits than listed is progress, not a failure):")

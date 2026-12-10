@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import os
+import posixpath
 import shutil
 import tarfile
 import tempfile
+import uuid
 from contextlib import suppress
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Optional
 
 
-# Expanded-data limits. These are intentionally generous enough for profile
-# workspaces and kanban attachment bundles, while putting a finite ceiling on
-# gzip/tar bombs before any archive bytes reach the requested destination.
+# Expanded-data limits. Intentionally generous enough for profile workspaces and kanban
+# attachment bundles, while putting a finite ceiling on gzip/tar bombs before any archive
+# bytes reach the requested destination.
 MAX_ARCHIVE_MEMBERS = 25_000
 MAX_ARCHIVE_MEMBER_BYTES = 1024 * 1024 * 1024  # 1 GiB
 MAX_ARCHIVE_TOTAL_BYTES = 5 * 1024 * 1024 * 1024  # 5 GiB
@@ -55,19 +58,47 @@ def normalize_archive_parts(member_name: str) -> list[str]:
     return parts
 
 
-def make_targz(base: str, root_dir: str, base_dir: str) -> str:
+def archive_parts_or_empty(member_name: str) -> tuple[str, ...]:
+    """:func:`normalize_archive_parts` as a tuple, or ``()`` for a name it refuses (its caller reports those)."""
+    try:
+        return tuple(normalize_archive_parts(member_name))
+    except ValueError:
+        return ()
+
+
+def _reject_drive_qualified_parts(parts: list[str], member_name: str) -> None:
+    """Reject any path component carrying a Windows drive/root prefix (e.g. ``foo/D:evil.txt``),
+    which resets a ``WindowsPath`` join outside the staging root."""
+    if any(PureWindowsPath(part).drive or PureWindowsPath(part).root for part in parts):
+        raise ValueError(f"Unsafe archive member path: {member_name}")
+
+
+def make_targz(base: str, root_dir: str, base_dir: str, *, link_source: Optional[Path] = None) -> str:
     """Create ``<base>.tar.gz`` of ``root_dir/base_dir`` in GNU tar format.
 
     Writes to a sibling temp file and renames onto the archive path only after it is fully written
     and fsynced, so a crash after the rename cannot leave a zero-tailed archive in its place.
+    ``root_dir/base_dir`` may be a symlink-preserving copy of ``link_source``: an absolute link into
+    ``link_source`` (installers link ``lsp/bin/<server>`` that way) is then archived as the matching
+    relative link, since :func:`safe_extract_targz` refuses absolute links.
     """
     archive_path = f"{base}.tar.gz"
     dest_dir = os.path.dirname(archive_path) or "."
+    source = os.path.realpath(link_source) if link_source is not None else None
+
+    def _relative_links(info: tarfile.TarInfo) -> tarfile.TarInfo:
+        if source is not None and info.issym() and os.path.isabs(info.linkname):
+            real = os.path.realpath(info.linkname)
+            if real == source or real.startswith(source + os.sep):
+                inside = posixpath.join(base_dir, *Path(os.path.relpath(real, source)).parts)
+                info.linkname = posixpath.relpath(inside, posixpath.dirname(info.name))
+        return info
+
     fd, tmp_path = tempfile.mkstemp(dir=dest_dir, prefix=".archive_", suffix=".tar.gz.tmp")
     try:
         with os.fdopen(fd, "wb") as f:
             with tarfile.open(fileobj=f, mode="w:gz", format=tarfile.GNU_FORMAT) as tf:
-                tf.add(str(Path(root_dir) / base_dir), arcname=base_dir)
+                tf.add(str(Path(root_dir) / base_dir), arcname=base_dir, filter=_relative_links)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, archive_path)
@@ -79,6 +110,65 @@ def make_targz(base: str, root_dir: str, base_dir: str) -> str:
     return archive_path
 
 
+def _create_archive_symlinks(links: list[tuple[tarfile.TarInfo, Path, Path]]) -> None:
+    """Create the archive's symlinks after every file is written, then refuse any that escapes.
+
+    Each entry is ``(member, path, root)``, ``root`` being the member's top-level directory. Links
+    come last so no file or directory is ever written through one. Containment is judged on the
+    real resolved path once all links exist, because a target such as ``y/../..`` only escapes
+    through another link (``y``), and that link may come later in the archive. That final check
+    runs with ``root`` moved to a random name: the caller publishes it under another name, so a
+    link that leaves ``root`` and walks back in by its archive name (``../<root>/x``) would then
+    point at another profile.
+    """
+    def _inside(root: Path, path: Path) -> bool:
+        real_root, resolved = os.path.realpath(root), os.path.realpath(path)
+        return resolved == real_root or resolved.startswith(real_root + os.sep)
+
+    made: dict[Path, bool] = {}
+    for member, target, root in links:
+        # Every parent must be a real directory, so no link is created through another link
+        # (in either archive order: a later link over an implied parent collides below).
+        parents = target.relative_to(root).parents
+        if PurePosixPath(member.linkname.replace("\\", "/")).is_absolute() \
+                or PureWindowsPath(member.linkname).drive \
+                or any((root / parent).is_symlink() for parent in parents):
+            raise ValueError(f"Archive symlink escapes the destination: {member.name}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists() or target.is_symlink():  # must not replace a member already extracted
+            raise ValueError(f"Archive symlink collides with another member: {member.name}")
+        made[target] = _symlink(member, target)
+    # Windows fixes a link's file/dir type at creation, and a link through another link created
+    # later saw no directory yet: recreate mismatched ones until every type matches its target.
+    for _ in links:
+        wrong = [(m, t) for m, t, _r in links if made[t] != os.path.isdir(t)]
+        if not wrong:
+            break
+        for member, target in wrong:
+            target.unlink()
+            made[target] = _symlink(member, target)
+    for root in {root for _m, _t, root in links}:
+        moved = root.with_name(f".{uuid.uuid4().hex}")
+        root.rename(moved)
+        try:
+            for member, target, _r in [entry for entry in links if entry[2] == root]:
+                if not _inside(moved, moved / target.relative_to(root)):
+                    raise ValueError(f"Archive symlink escapes the destination: {member.name}")
+        finally:
+            moved.rename(root)
+
+
+def _symlink(member: tarfile.TarInfo, target: Path) -> bool:
+    """Create ``target`` -> ``member.linkname`` (either separator style); return the dir flag used."""
+    link_text = member.linkname.replace("\\", "/").replace("/", os.sep)
+    is_dir = os.path.isdir(target.parent / link_text)
+    try:
+        os.symlink(link_text, target, target_is_directory=is_dir)
+    except OSError as exc:  # Windows without the symlink privilege (Developer Mode off)
+        raise ValueError(f"Cannot create the archive symlink {member.name} on this system: {exc}") from exc
+    return is_dir
+
+
 def _validated_members(tf: tarfile.TarFile) -> list[tuple[tarfile.TarInfo, list[str]]]:
     """Read and validate every header without writing archive contents."""
     validated: list[tuple[tarfile.TarInfo, list[str]]] = []
@@ -86,12 +176,10 @@ def _validated_members(tf: tarfile.TarFile) -> list[tuple[tarfile.TarInfo, list[
 
     for count, member in enumerate(tf, start=1):
         if count > MAX_ARCHIVE_MEMBERS:
-            raise ValueError(
-                f"Archive has too many members (limit: {MAX_ARCHIVE_MEMBERS})"
-            )
+            raise ValueError(f"Archive has too many members (limit: {MAX_ARCHIVE_MEMBERS})")
 
         parts = normalize_archive_parts(member.name)
-        if not (member.isdir() or member.isfile()):
+        if not (member.isdir() or member.isfile() or member.issym()):
             raise ValueError(f"Unsupported archive member type: {member.name}")
 
         if member.isfile():
@@ -106,8 +194,7 @@ def _validated_members(tf: tarfile.TarFile) -> list[tuple[tarfile.TarInfo, list[
             total_bytes += size
             if total_bytes > MAX_ARCHIVE_TOTAL_BYTES:
                 raise ValueError(
-                    "Archive exceeds total expanded size limit "
-                    f"({MAX_ARCHIVE_TOTAL_BYTES} bytes)"
+                    f"Archive exceeds total expanded size limit ({MAX_ARCHIVE_TOTAL_BYTES} bytes)"
                 )
 
         validated.append((member, parts))
@@ -115,12 +202,7 @@ def _validated_members(tf: tarfile.TarFile) -> list[tuple[tarfile.TarInfo, list[
     return validated
 
 
-def _copy_bounded_member(
-    extracted,
-    target: Path,
-    member: tarfile.TarInfo,
-    total_written: list[int],
-) -> None:
+def _copy_bounded_member(extracted, target: Path, member: tarfile.TarInfo, total_written: list[int]) -> None:
     """Copy one regular member while re-enforcing expanded byte limits."""
     member_written = 0
     with extracted, open(target, "wb") as dst:
@@ -132,79 +214,48 @@ def _copy_bounded_member(
             total_written[0] += len(chunk)
             if member_written > MAX_ARCHIVE_MEMBER_BYTES:
                 raise ValueError(
-                    "Archive member exceeds expanded size limit during extraction: "
-                    f"{member.name}"
+                    f"Archive member exceeds expanded size limit during extraction: {member.name}"
                 )
             if total_written[0] > MAX_ARCHIVE_TOTAL_BYTES:
-                raise ValueError(
-                    "Archive exceeds total expanded size limit during extraction"
-                )
+                raise ValueError("Archive exceeds total expanded size limit during extraction")
             dst.write(chunk)
-
     if member_written != member.size:
-        raise ValueError(
-            f"Archive member size changed during extraction: {member.name}"
-        )
+        raise ValueError(f"Archive member size changed during extraction: {member.name}")
 
 
-def _install_staged_tree(staged: Path, destination: Path) -> None:
-    """Land a fully extracted tree, atomically for absent/empty destinations."""
-    if not destination.exists():
-        staged.replace(destination)
-        return
-    if not destination.is_dir():
-        raise ValueError(f"Archive destination is not a directory: {destination}")
+def safe_extract_targz(archive: Path, destination: Path, *, allow_symlinks: bool = False) -> None:
+    """Extract ``archive`` into ``destination`` without path escapes.
 
-    try:
-        next(destination.iterdir())
-    except StopIteration:
-        destination.rmdir()
-        staged.replace(destination)
-        return
-
-    # Compatibility for callers that deliberately extract into a populated
-    # staging tree. All hostile-input and read failures have already settled
-    # in the private tree before this merge begins.
-    shutil.copytree(staged, destination, dirs_exist_ok=True)
-
-
-def safe_extract_targz(archive: Path, destination: Path) -> None:
-    """Extract ``archive`` into ``destination`` without path escapes or links.
-
-    Only directories and regular files are extracted; symlinks, hardlinks, and device nodes raise
-    rather than being silently skipped, so a tampered archive fails the import instead of landing a
-    partial tree. Headers are validated and expanded-size capped BEFORE any byte reaches
-    ``destination``, and the tree is staged in a sibling temp dir so a rejected archive cannot leave
-    a partial result behind.
+    Directories and regular files are extracted as-is. With ``allow_symlinks`` a symlink is
+    recreated when it resolves inside its top-level archive directory (see
+    :func:`_create_archive_symlinks`); otherwise it raises, as hardlinks and device nodes always
+    do, so a tampered archive fails the import instead of landing a partial tree. ``destination``
+    must be a fresh staging directory the caller discards on error.
     """
-    destination = Path(destination)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-
-    with tempfile.TemporaryDirectory(
-        prefix=".hermes_extract_", dir=destination.parent
-    ) as tmpdir:
-        staged = Path(tmpdir) / "tree"
-        staged.mkdir()
-
-        with tarfile.open(archive, "r:gz") as tf:
-            members = _validated_members(tf)
-            total_written = [0]
-            for member, parts in members:
-                target = staged.joinpath(*parts)
-                if member.isdir():
-                    target.mkdir(parents=True, exist_ok=True)
-                    continue
-
-                target.parent.mkdir(parents=True, exist_ok=True)
-                extracted = tf.extractfile(member)
-                if extracted is None:
-                    raise ValueError(f"Cannot read archive member: {member.name}")
-
-                _copy_bounded_member(extracted, target, member, total_written)
-                with suppress(OSError):
-                    os.chmod(target, member.mode & 0o777)
-
-        _install_staged_tree(staged, destination)
+    links: list[tuple[tarfile.TarInfo, Path, Path]] = []
+    with tarfile.open(archive, "r:gz") as tf:
+        validated = _validated_members(tf)
+        total_written = [0]
+        for member, parts in validated:
+            if os.name == "nt":
+                _reject_drive_qualified_parts(parts, member.name)
+            target = destination.joinpath(*parts)
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            if member.issym() and allow_symlinks:
+                links.append((member, target, destination / parts[0]))
+                continue
+            if not member.isfile():
+                raise ValueError(f"Unsupported archive member type: {member.name}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            extracted = tf.extractfile(member)
+            if extracted is None:
+                raise ValueError(f"Cannot read archive member: {member.name}")
+            _copy_bounded_member(extracted, target, member, total_written)
+            with suppress(OSError):
+                os.chmod(target, member.mode & 0o777)
+    _create_archive_symlinks(links)
 
 
 def archive_root_dirs(archive: Path) -> set[str]:
@@ -215,11 +266,9 @@ def archive_root_dirs(archive: Path) -> set[str]:
     archive) without first mutating a live tree.
     """
     with tarfile.open(archive, "r:gz") as tf:
-        return {
-            parts[0]
-            for member, parts in _validated_members(tf)
-            if len(parts) > 1 or member.isdir()
-        }
+        return {parts[0] for member in tf.getmembers()
+                for parts in [normalize_archive_parts(member.name)]
+                if len(parts) > 1 or member.isdir()}
 
 
 def copy_regular_files(src: Path, dst: Path) -> int:
@@ -239,3 +288,30 @@ def copy_regular_files(src: Path, dst: Path) -> int:
         shutil.copyfile(entry, target)
         copied += 1
     return copied
+
+
+def write_staged_archive_file(staged: Path, rel: str, content: str) -> Path:
+    """Write ``rel`` as a regular file inside a staged export tree without following symlinks.
+
+    ``shutil.copytree(..., symlinks=True)`` preserves links from the live profile, so writing an
+    overlay directly through ``target.write_text`` would follow a symlink at ``rel`` into the live
+    filesystem and archive a link instead of the overlay. Unlink a symlink leaf and refuse any
+    symlinked parent component instead.
+    """
+    parts = normalize_archive_parts(rel)
+    _reject_drive_qualified_parts(parts, rel)
+    cur = staged
+    for part in parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Refusing to write through symlinked parent directory: {rel!r}")
+        if cur.exists() and not cur.is_dir():
+            raise ValueError(f"Parent path is not a directory: {rel!r}")
+        cur.mkdir(exist_ok=True)
+    target = cur / parts[-1]
+    if target.is_symlink():
+        target.unlink()
+    elif target.is_dir():
+        raise ValueError(f"Target path is a directory: {rel!r}")
+    target.write_text(content, encoding="utf-8")
+    return target

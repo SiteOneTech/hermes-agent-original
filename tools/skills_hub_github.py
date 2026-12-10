@@ -25,7 +25,7 @@ logger = logging.getLogger("tools.skills_hub")
 _GIT_OBJECT_SHA_RE = re.compile(r"[0-9a-fA-F]{40,64}\Z")
 
 # GitHub tap repo (owner/repo) -> provider label used by the docs-site catalog
-# (website/scripts/extract-skills.py::GITHUB_TAP_LABELS). The runtime index collapses every tap into
+# (apps/docs/scripts/extract-skills.py::GITHUB_TAP_LABELS). The runtime index collapses every tap into
 # source="github"; ``extra.provider`` keeps per-tap identity searchable/filterable without disturbing
 # dedup / floor / index-skip logic keyed on the bare source id.
 GITHUB_TAP_PROVIDERS = {
@@ -150,7 +150,7 @@ class GitHubAuth:
         from agent.secret_scope import get_secret
         app_id, key_path = get_secret("GITHUB_APP_ID"), get_secret("GITHUB_APP_PRIVATE_KEY_PATH")
         installation_id = get_secret("GITHUB_APP_INSTALLATION_ID")
-        if not all([app_id, key_path, installation_id]):
+        if not app_id or not key_path or not installation_id:
             return None
         try:
             import jwt  # PyJWT

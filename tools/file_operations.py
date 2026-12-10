@@ -11,7 +11,6 @@ import base64
 import binascii
 import os
 import re
-import stat
 import sys
 import difflib
 import hashlib
@@ -121,6 +120,10 @@ class FileOperations(ABC):
         """Apply a V4A format patch."""
 
     @abstractmethod
+    def entry_write_denied(self, path: str, verb: str) -> Optional[str]:
+        """Why deleting or moving the directory entry ``path`` is refused, or None."""
+
+    @abstractmethod
     def delete_file(self, path: str) -> WriteResult:
         """Delete a file. Returns WriteResult with .error set on failure."""
 
@@ -141,141 +144,28 @@ class FileOperations(ABC):
 # Image extensions (subset of binary that we can return as base64)
 IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.ico'}
 
-# Echoed by the compound write probe when the path does not exist. A compound
-# command only reports its *last* exit status, so the missing-file signal
-# travels in-band.
+# Echoed by the size probe when the path exists but is not a regular file.
+# `wc -c` prints only digits, so this can never collide with a real size.
+NOT_REGULAR_SENTINEL = "__hermes_not_regular__"
+
+# Echoed by the compound read/write probes when the path does not exist. A
+# compound command only reports its *last* exit status, so the missing-file
+# signal that ``_probe_regular_file`` carries in ``exit 1`` travels in-band.
 MISSING_SENTINEL = "__hermes_missing__"
 
+_READ_SENTINEL_PREFIX = "__HERMES_RF_"
 _WRITE_SENTINEL_PREFIX = "__HERMES_WF_"
 _BYTES_SENTINEL_PREFIX = "__HERMES_RB_"
 
-# Safe reader (``_read_regular_file_page``). Every shell-backed read runs ONE Python
-# snippet in the target environment that opens with O_NONBLOCK, fstat()s the
-# descriptor it just opened and reads through that same descriptor. Without an
-# interpreter the read fails closed: a ``[ -f ]`` check followed by ``wc``/``head``/
-# ``sed``/``cat`` re-resolves the pathname (TOCTOU) and blocks on a FIFO or device.
-_SAFE_FILE_READER_PYTHON_ERROR = (
-    "Safe file reader requires Python in the target environment; "
-    "no insecure shell fallback was used.")
-_SAFE_READER_BAD_PAYLOAD = "Safe file reader returned invalid encoded data."
-_SAFE_READ_MARKER_PREFIX = "__HERMES_SR_"
-_SAMPLE_BYTES = 1000          # leading bytes that drive binary detection
-_THROUGH_EOF = 2**31 - 1      # ``end_line`` meaning "every line"
-# ``read_file_raw`` returns the whole file (patch/V4A read through it), so it carries a
-# hard size cap: beyond it a caller must use offset/limit range reads instead.
+# read_file_raw loads the whole file into memory (no paging). Cap it so a huge
+# target - reached via the write path's per-path lock, among others - can't
+# exhaust memory; callers that need a slice should use the paginated read.
 _RAW_READ_MAX_BYTES = 50 * 1024 * 1024
 
-# Body of the safe-reader snippet; ``_read_regular_file_page`` prepends the
-# parameters (``m``, ``p``, ``offset``, ``end_line``, ``max_bytes``, ``metadata_only``,
-# ``clamp``, ``SAMPLE``) as Python literals. ``scan`` mirrors ``_read_file_native``
-# byte for byte: 1 MiB chunks, each selected line clamped to ``clamp`` bytes before
-# its newline, ``total`` counting newlines plus a final unterminated line. Output is
-# a single ``<m>{json}<m>`` line; file bytes travel only base64-encoded inside it.
-_SAFE_READ_SNIPPET = r'''
-import base64, errno, json, os, stat
-def kind(mode):
-    for test, name in ((stat.S_ISDIR, 'directory'), (stat.S_ISFIFO, 'FIFO'), (stat.S_ISSOCK, 'socket'),
-                       (stat.S_ISCHR, 'character device'), (stat.S_ISBLK, 'block device')):
-        if test(mode):
-            return name
-    return 'special file'
-def scan(f, max_read_bytes=None):
-    page, total, lineno, kept, partial = [], 0, 1, 0, False
-    read_bytes = 0
-    while True:
-        # A regular file can grow after fstat(). Probe one byte beyond the
-        # approved size so no more than max_read_bytes can ever be exported.
-        read_size = 1 << 20 if max_read_bytes is None else min(1 << 20, max_read_bytes + 1 - read_bytes)
-        if read_size <= 0:
-            return b''.join(page), total + (1 if partial else 0), True
-        chunk = f.read(read_size)
-        if not chunk:
-            break
-        read_bytes += len(chunk)
-        if max_read_bytes is not None and read_bytes > max_read_bytes:
-            return b''.join(page), total + (1 if partial else 0), True
-        if lineno > end_line:
-            total += chunk.count(b'\n')
-            partial = chunk[-1:] != b'\n'
-            continue
-        pos, n = 0, len(chunk)
-        while pos < n:
-            nl = chunk.find(b'\n', pos)
-            end = n if nl < 0 else nl
-            wanted = offset <= lineno <= end_line
-            if wanted:
-                room = end - pos if clamp is None else min(end - pos, max(clamp - kept, 0))
-                if room:
-                    page.append(chunk[pos:pos + room])
-                kept += end - pos
-            if nl < 0:
-                partial = True
-                break
-            if wanted:
-                page.append(b'\n')
-            total, lineno, kept, partial, pos = total + 1, lineno + 1, 0, False, nl + 1
-    return b''.join(page), total + (1 if partial else 0), False
-flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOCTTY', 0) | getattr(os, 'O_BINARY', 0)
-try:
-    fd = os.open(p, flags)
-except OSError as exc:
-    if exc.errno in (errno.ENOENT, errno.ENOTDIR):
-        out = {'state': 'missing'}
-    elif exc.errno == errno.ENXIO:
-        try:
-            what = kind(os.stat(p).st_mode)  # naming only: the open was refused, nothing is read
-        except OSError:
-            what = 'socket or device'
-        out = {'state': 'not_regular', 'kind': what}
-    else:
-        out = {'state': 'error', 'message': str(exc)}
-else:
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            out = {'state': 'not_regular', 'kind': kind(st.st_mode)}
-        elif max_bytes is not None and st.st_size > max_bytes:
-            out = {'state': 'too_large', 'file_size': st.st_size}
-        elif metadata_only:
-            out = {'state': 'regular', 'file_size': st.st_size}
-        else:
-            f = os.fdopen(fd, 'rb')
-            fd = None
-            with f:
-                sample_limit = SAMPLE if max_bytes is None else min(SAMPLE, max_bytes + 1)
-                sample = f.read(sample_limit)
-                grew_during_read = max_bytes is not None and len(sample) > max_bytes
-                f.seek(0)
-                if offset <= end_line and not grew_during_read:
-                    page, total, grew_during_read = scan(f, max_bytes)
-                else:
-                    page, total = b'', 0
-                observed_size = os.fstat(f.fileno()).st_size
-            if grew_during_read or (max_bytes is not None and observed_size > max_bytes):
-                # The precise final size can race with a writer, but it is at
-                # least one byte past the limit when bounded reads observed it.
-                out = {'state': 'too_large', 'file_size': max(observed_size, max_bytes + 1)}
-            else:
-                out = {'state': 'regular', 'file_size': st.st_size, 'total_lines': total,
-                       'sample': base64.b64encode(sample).decode('ascii'),
-                       'page': base64.b64encode(page).decode('ascii')}
-    except Exception as exc:
-        out = {'state': 'error', 'message': str(exc)}
-    finally:
-        if fd is not None:
-            os.close(fd)
-print(m + json.dumps(out, separators=(',', ':')) + m)
-'''
 
+class _TooLarge(ExecuteResult):
+    """A byte-exact read refused for exceeding its cap (a read failure, never "not found")."""
 
-def _file_kind(mode: int) -> str:
-    """Human name for a non-regular ``st_mode`` (same wording as the snippet's ``kind``)."""
-    for test, name in ((stat.S_ISDIR, "directory"), (stat.S_ISFIFO, "FIFO"),
-                       (stat.S_ISSOCK, "socket"), (stat.S_ISCHR, "character device"),
-                       (stat.S_ISBLK, "block device")):
-        if test(mode):
-            return name
-    return "special file"
 
 def _new_sentinel(prefix: str) -> str:
     """Per-call separator line for a compound shell probe. 128 random bits make a
@@ -335,10 +225,6 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
     terminal tool is picked up immediately; the init-time ``self.cwd`` is only a
     fallback for envs that don't track cwd (using it for every call once made
     patches "succeed" with a plausible diff while landing in the wrong directory).
-
-    Reads need ``python3`` (or ``python``) in the target environment: the descriptor-
-    level O_NONBLOCK/fstat/S_ISREG validation of ``_read_regular_file_page`` cannot be
-    replaced by a pathname shell fallback, so without an interpreter reads fail closed.
     """
 
     def __init__(self, terminal_env, cwd: str | None = None):
@@ -356,7 +242,10 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
     def _exec(self, command: str, cwd: str | None = None, timeout: int | None = None,
               stdin_data: str | None = None) -> ExecuteResult:
         """Run ``command`` on the backend. cwd: explicit arg → live ``env.cwd`` →
-        init-time ``self.cwd``. ``stdin_data`` is piped (bypasses ARG_MAX)."""
+        init-time ``self.cwd``. ``stdin_data`` is piped (bypasses ARG_MAX).
+
+        A command whose answer does not depend on the session directory passes
+        ``cwd=self._lookup_cwd()``; an explicit cwd other than the session's never moves it."""
         kwargs = {}
         if timeout:
             kwargs['timeout'] = timeout
@@ -372,7 +261,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         # ``cd:`` line reads like a sandbox/mount fault at the requested path.
         cwd_error = ""
         if exit_code == 126 and "cd: " in output:
-            from tools.terminal_tool_config import _is_container_backend
+            from terminal_backends.config import _is_container_backend
             env_type = getattr(self.env, "env_type", None)
             hint = ("; for container backends use a path inside the container, e.g. /workspace"
                     if env_type and _is_container_backend(env_type) else "")
@@ -385,13 +274,13 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             exit_code = 1
         return ExecuteResult(stdout=output, exit_code=exit_code, cwd_error=cwd_error)
 
-    def _has_command(self, cmd: str) -> bool:
+    def _has_command(self, cmd: str, cwd: str | None = None) -> bool:
         """Check if a command exists in the environment (cached); rg goes through
-        the resolver so a mid-session install becomes visible."""
+        the resolver so a mid-session install becomes visible. ``cwd``: see ``_exec``."""
         if cmd == "rg":
             return self._resolve_command(cmd) is not None
         if cmd not in self._command_cache:
-            result = self._exec(f"command -v {cmd} >/dev/null 2>&1 && echo 'yes'")
+            result = self._exec(f"command -v {cmd} >/dev/null 2>&1 && echo 'yes'", cwd=cwd)
             if result.cwd_error:  # the probe never ran: no verdict to cache
                 return False
             self._command_cache[cmd] = result.stdout.strip() == 'yes'
@@ -403,43 +292,6 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
 
     def _head(self, path: str, nbytes: int) -> ExecuteResult:
         return self._exec(f"head -c {nbytes} {self._escape_shell_arg(path)} 2>/dev/null")
-
-    def _run_python_snippet(self, snippet: str) -> ExecuteResult:
-        """Run ``snippet`` via the backend's ``python3``, retrying with ``python`` when
-        the ``python3`` name never reached an interpreter (Windows / older systems).
-
-        The safe reader's wire protocol is a visible ``python3 -c`` program keyed by a
-        per-call marker, so the snippet travels shell-quoted rather than base64-wrapped
-        (``_exec_python_snippet`` serves the other, wrapper-only call sites).
-        """
-        result = self._exec(f"python3 -c {self._escape_shell_arg(snippet)}")
-        if result.exit_code != 0 and self._interpreter_missing(result):
-            result = self._exec(f"python -c {self._escape_shell_arg(snippet)}")
-        return result
-
-    @staticmethod
-    def _interpreter_missing(result: ExecuteResult) -> bool:
-        """Whether a ``python* -c`` attempt never ran an interpreter: the shell's 127,
-        its unambiguous wording (``command not found`` / ``python*: not found`` /
-        Windows' ``python* is not recognized``)."""
-        text = (result.stdout or "").lower()
-        return result.exit_code == 127 or any(
-            phrase in text
-            for phrase in (
-                "command not found",
-                "python3: not found",
-                "python: not found",
-                "python3 is not recognized",
-                "python is not recognized",
-            )
-        )
-
-    @staticmethod
-    def _python_path(path: str) -> str:
-        """``path`` as the backend's Python (a native binary) sees it: on Windows the
-        Git Bash ``/c/Users/x`` form becomes ``C:/Users/x``; identical elsewhere."""
-        from tools.environments.local import _IS_WINDOWS, _msys_to_windows_path
-        return _msys_to_windows_path(path).replace("\\", "/") if _IS_WINDOWS and path else path
 
     def _fenced_read(self, body: str, *more: str) -> tuple[Optional[list[str]], Optional[int], ExecuteResult]:
         """Run BODY, then each of MORE, each in its own sentinel-delimited segment; return (those
@@ -495,14 +347,20 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             return None
         return self._decode_base64_sample(segments[0])
 
-    def _read_exact_bytes(self, path: str) -> tuple[Optional[bytes], Optional[ExecuteResult]]:
+    def _read_exact_bytes(self, path: str, max_bytes: Optional[int] = None,
+                          ) -> tuple[Optional[bytes], Optional[ExecuteResult]]:
         """The file's bytes exactly, for the edit paths that write back every line they did not touch.
 
         The text transport cannot carry them: it decodes with errors="replace", so a byte UTF-8 cannot
         decode comes back as U+FFFD and the edit then persists it. A native read on the local POSIX host,
         else base64 over the transport; ``(None, result)`` hands back the failed shell read for the
         caller's message. Only a regular file gets a native open (a FIFO would block this thread); the
-        rest take the shell path and its timeout, as before."""
+        rest take the shell path and its timeout, as before. Past *max_bytes* the read is refused, and
+        the native read stops one byte after it, so a file that grew past its size probe never lands
+        in memory whole."""
+        too_large = None if max_bytes is None else _TooLarge(
+            stdout=f"{path}: file is too large (over {max_bytes:,} bytes); read a range with offset/limit",
+            exit_code=1)
         if self._native_read_enabled():
             import stat as _stat
             full = path if os.path.isabs(path) else os.path.join(
@@ -516,7 +374,8 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
                 try:
                     if _stat.S_ISREG(os.fstat(fd).st_mode):
                         with open(fd, "rb", closefd=False) as fh:
-                            return fh.read(), None
+                            data = fh.read() if max_bytes is None else fh.read(max_bytes + 1)
+                        return (None, too_large) if max_bytes is not None and len(data) > max_bytes else (data, None)
                 finally:
                     os.close(fd)
             except OSError:
@@ -527,7 +386,9 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         # which the edit paths then write back. The file's own byte count travels beside it: output
         # INSIDE the fence decodes too, so only a read that matches it is ever handed to a writer.
         arg = self._escape_shell_arg(path)
-        segments, read_rc, result = self._fenced_read(f"base64 < {arg}", f"wc -c < {arg}")
+        # ``head -c`` bounds the transfer itself, so a stale size probe cannot pull the whole file.
+        segments, read_rc, result = self._fenced_read(
+            self._bounded("base64", arg, max_bytes), f"wc -c < {arg}")
         garbled = ExecuteResult(stdout=f"{path}: the backend returned a garbled byte-exact read", exit_code=1)
         if segments is None:
             # No fenced reply: the command never ran as written (a wrapper ``cd`` failed, the backend
@@ -536,16 +397,25 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         if read_rc is None:
             return None, garbled
         if read_rc == 127:  # no base64 on this backend (busybox, distroless): try the hex transport
-            return self._read_exact_bytes_hex(path)
+            data, failed = self._read_exact_bytes_hex(path, max_bytes)
+            return (None, too_large) if isinstance(failed, _TooLarge) else (data, failed)
         payload, size = segments
         if read_rc != 0:
             # stderr is merged into the fenced segment, so that segment holds base64's own diagnostic
             # ("No such file or directory", "Permission denied"): keep it for the caller's message.
             return None, self._failed_read(path, payload, read_rc)
         data = self._decode_base64_sample(payload)
+        if data is not None and max_bytes is not None and len(data) > max_bytes:
+            return None, too_large  # before the size match: a capped read is shorter than wc -c
         if data is None or not self._matches_size(data, size):  # stray output: refuse, never echo it back
             return None, garbled
         return data, None
+
+    @staticmethod
+    def _bounded(encoder: str, arg: str, max_bytes: Optional[int]) -> str:
+        """*encoder* over the file at *arg*, behind ``head -c`` one byte past *max_bytes* when there is a cap.
+        The redirect wraps the whole pipeline so a failed open still sets the read's exit status."""
+        return f"{encoder} < {arg}" if max_bytes is None else f"{{ head -c {max_bytes + 1} | {encoder}; }} < {arg}"
 
     @staticmethod
     def _failed_read(path: str, payload: str, read_rc: int) -> ExecuteResult:
@@ -553,7 +423,8 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         return ExecuteResult(stdout=_strip_terminal_fence_leaks(payload).strip() or f"{path}: exit {read_rc}",
                              exit_code=read_rc)
 
-    def _read_exact_bytes_hex(self, path: str) -> tuple[Optional[bytes], Optional[ExecuteResult]]:
+    def _read_exact_bytes_hex(self, path: str, max_bytes: Optional[int] = None,
+                              ) -> tuple[Optional[bytes], Optional[ExecuteResult]]:
         """``od`` fallback for a backend without ``base64``, fenced the same way.
 
         ``read_file_raw`` is the edit paths' source read AND, through ``_apply_add``, their
@@ -562,7 +433,8 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         present in busybox; when it is missing too the caller gets a transport error, never a
         not-found."""
         arg = self._escape_shell_arg(path)
-        segments, read_rc, result = self._fenced_read(f"od -An -v -tx1 < {arg}", f"wc -c < {arg}")
+        segments, read_rc, result = self._fenced_read(
+            self._bounded("od -An -v -tx1", arg, max_bytes), f"wc -c < {arg}")
         unavailable = ExecuteResult(
             stdout=f"{path}: this backend has neither base64 nor od, so a byte-exact read is unavailable",
             exit_code=1)
@@ -577,6 +449,8 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             data = bytes.fromhex("".join(_strip_terminal_fence_leaks(payload).split()))
         except ValueError:
             data = None
+        if data is not None and max_bytes is not None and len(data) > max_bytes:
+            return None, _TooLarge(exit_code=1)
         if data is None or not self._matches_size(data, size):
             return None, ExecuteResult(stdout=f"{path}: the backend returned a garbled byte-exact read",
                                        exit_code=1)
@@ -645,7 +519,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         """Prefix each line with a compact ``<n>|`` gutter, clamping long lines. Not
         fixed-width: padding cost ~16% more tokens per line for no accuracy gain in
         A/B, while dropping numbers regressed line-referencing."""
-        from tools.tool_output_limits import get_max_line_length
+        from tools.results import get_max_line_length
         max_line_length = get_max_line_length()
         # A trailing newline terminates the final line — it does not start a new,
         # empty one. Splitting without dropping it rendered a phantom "<N+1>|"
@@ -662,17 +536,15 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         host's). A host path under the configured workspace mount is rewritten
         to that container path first, so a Windows drive path is readable
         inside Docker. Must run BEFORE shell escaping — ~ doesn't expand in quotes."""
-        from tools.terminal_tool_config import _is_container_backend, translate_mounted_host_path
-        env_type = getattr(self.env, "env_type", None)
-        if isinstance(env_type, str) and env_type and _is_container_backend(env_type):
-            host_root = getattr(self.env, "host_cwd", None)
-            container_root = getattr(self.env, "host_cwd_mount", None) or "/workspace"
-            translated = translate_mounted_host_path(path, host_root or "", container_root)
-            if translated:
-                return translated
+        from terminal_backends.config import translate_mounted_host_path
+        host_root = getattr(self.env, "host_cwd", None)
+        container_root = getattr(self.env, "host_cwd_mount", None) or "/workspace"
+        translated = translate_mounted_host_path(path, host_root or "", container_root)
+        if translated:
+            return translated
         if not path or not path.startswith('~'):
             return path
-        result = self._exec("echo $HOME")
+        result = self._exec("echo $HOME", cwd=self._lookup_cwd())
         if result.exit_code == 0 and result.stdout.strip():
             home = result.stdout.strip()
             if path == '~':
@@ -685,7 +557,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             slash_idx = rest.find('/')
             username = rest[:slash_idx] if slash_idx >= 0 else rest
             if username and re.fullmatch(r'[a-zA-Z0-9._-]+', username):
-                expand_result = self._exec(f"echo ~{username}")
+                expand_result = self._exec(f"echo ~{username}", cwd=self._lookup_cwd())
                 if expand_result.exit_code == 0 and expand_result.stdout.strip():
                     return expand_result.stdout.strip() + path[1 + len(username):]
         return path
@@ -705,7 +577,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         such as regex patterns. Backslash compensation applies only to the
         local Windows argv transport. Serialized shell text stays literal.
         """
-        from tools.environments.local import _IS_WINDOWS, _bash_safe_path
+        from terminal_backends.local import _IS_WINDOWS, _bash_safe_path
 
         if translate_path:
             arg = _bash_safe_path(arg)
@@ -719,7 +591,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         understand the MSYS ``/c/...`` form and Hermes disables MSYS argument
         conversion, so nothing translates it back (→ ``os error 3``). ``C:/Users/x``
         is accepted by every layer. Identical to ``_escape_shell_arg`` off Windows."""
-        from tools.environments.local import _IS_WINDOWS, _msys_to_windows_path
+        from terminal_backends.local import _IS_WINDOWS, _msys_to_windows_path
         if _IS_WINDOWS and arg:
             arg = _msys_to_windows_path(arg).replace("\\", "/")
         return "'" + arg.replace("'", "'\"'\"'") + "'"
@@ -799,13 +671,41 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
     # --- READ ---------------------------------------------------------------
 
     @staticmethod
-    def _not_regular_error(path: str, kind: Optional[str] = None) -> ReadResult:
-        """Error for a path that exists but is not a regular file (``kind`` names what
-        it is when known). Reading it could block indefinitely, so nothing did."""
-        what = f"it is a {kind}" if kind else "directory, dangling symlink, FIFO, socket, or device"
+    def _not_regular_error(path: str) -> ReadResult:
+        """Error for a path that exists but would block if read."""
         return ReadResult(error=(
-            f"Cannot read '{path}': not a regular file ({what}). "
-            "Reading it could block indefinitely."))
+            f"Cannot read '{path}': not a regular file (directory, dangling symlink, "
+            "FIFO, socket, or device). Reading it could block indefinitely."))
+
+    def _probe_regular_file(self, path: str) -> tuple[int, str]:
+        """Byte size of a REGULAR file: ``(file_size, status)`` with status ``"ok"``,
+        ``"missing"``, ``"not_regular"``, ``"bad_size"`` (unparseable ``wc``),
+        ``"env_unavailable"``, or the named working-directory error when the exec
+        wrapper itself failed (``_env_unavailable_error`` surfaces it verbatim).
+        ``wc -c <`` on a writer-less FIFO/socket//dev/zero blocks forever and a
+        name-based blocklist can't cover a FIFO (a file TYPE at any path); ``[ -f ]``
+        is a stat (symlinks followed) so it answers without touching content. A dangling
+        symlink is ``not_regular``, never ``missing``: the entry exists, and a writer
+        told the path is free would follow the link and create its target."""
+        arg = self._escape_shell_arg(path)
+        # A missing path ECHOES its sentinel: a non-zero exit with no sentinel means the shell itself did
+        # not run (container still starting, removed out-of-band, transport down) — not a missing file.
+        # Reporting that as "File not found" made the model trust a false negative for the whole session.
+        stat_result = self._exec(
+            f"if [ -f {arg} ]; then wc -c < {arg} 2>/dev/null; "
+            f"elif [ -e {arg} ] || [ -L {arg} ]; then echo {NOT_REGULAR_SENTINEL}; "
+            f"else echo {MISSING_SENTINEL}; fi")
+        stat_output = _strip_terminal_fence_leaks(stat_result.stdout).strip()
+        if stat_output == MISSING_SENTINEL:
+            return 0, "missing"
+        if stat_output == NOT_REGULAR_SENTINEL:
+            return 0, "not_regular"
+        if stat_result.exit_code != 0:
+            return 0, stat_result.cwd_error or "env_unavailable"
+        try:
+            return int(stat_output), "ok"
+        except ValueError:
+            return 0, "bad_size"
 
     def _env_unavailable_error(self, path: str, status: str = "env_unavailable") -> ReadResult:
         if status != "env_unavailable":
@@ -813,107 +713,15 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         return ReadResult(error=(f"Terminal environment unavailable: could not stat {path} "
                                  "(the sandbox may still be starting or was removed). Retry shortly."))
 
-    def _read_regular_file_page(self, path: str, offset: int, end_line: int, *,
-                                max_bytes: Optional[int] = None, metadata_only: bool = False,
-                                line_clamp_bytes: Optional[int] = None) -> dict:
-        """Read lines ``offset..end_line`` of ``path`` through ONE descriptor in the
-        target environment. The backend may be a container or a remote host, so no
-        host-side ``os.stat`` can protect it: the snippet opens with ``O_NONBLOCK`` (a
-        writer-less FIFO or a device cannot stall the open), ``fstat``s the descriptor
-        it just opened, accepts only ``S_ISREG`` and reads through that same descriptor;
-        no pathname is re-resolved between the check and the read.
-
-        States: ``{"state": "regular", "file_size", "total_lines", "sample", "page"}``
-        (``sample``/``page`` base64; ``page`` holds the selected lines exactly as stored,
-        each clamped to ``line_clamp_bytes`` before its newline; ``end_line < offset``
-        requests no page and skips the line scan), ``regular`` with only ``file_size``
-        when ``metadata_only``, ``too_large`` (+``file_size``, before any byte is
-        exported) when the file exceeds ``max_bytes``, ``not_regular`` (+``kind``),
-        ``missing``, ``error`` (+``message``) and, when no reply came back at all,
-        ``no_python`` or ``env_unavailable``.
-
-        Wire protocol: one ``<marker>{json}<marker>`` line with a per-call random
-        marker. Anything else the backend prints (banners, fence leaks, an echoed
-        command) is ignored, and file bytes only travel base64-encoded inside the JSON,
-        so no raw content ever reaches the shell or the parser."""
-        marker = _new_sentinel(_SAFE_READ_MARKER_PREFIX)
-        snippet = (
-            f"m = {marker!r}\n"
-            f"p = {self._python_path(path)!r}\n"
-            f"offset = {int(offset)}\n"
-            f"end_line = {int(end_line)}\n"
-            f"max_bytes = {None if max_bytes is None else int(max_bytes)!r}\n"
-            f"metadata_only = {bool(metadata_only)!r}\n"
-            f"clamp = {None if line_clamp_bytes is None else int(line_clamp_bytes)!r}\n"
-            f"SAMPLE = {_SAMPLE_BYTES}\n"
-        ) + _SAFE_READ_SNIPPET
-        result = self._run_python_snippet(snippet)
-        # The wrapper can reject its own cwd before the Python interpreter has
-        # run. Preserve that diagnostic instead of classifying the absent
-        # sentinel as a transiently unavailable environment; callers need the
-        # invalid terminal.cwd (and container hint) to fix the real cause.
-        cwd_error = getattr(result, "cwd_error", "")
-        if isinstance(cwd_error, str) and cwd_error:
-            return {"state": "error", "message": cwd_error}
-        stdout = _strip_terminal_fence_leaks(result.stdout or "")
-        for match in re.finditer(re.escape(marker) + r"(\{.*?\})" + re.escape(marker), stdout):
-            try:
-                payload = json.loads(match.group(1))
-            except ValueError:
-                continue
-            if isinstance(payload, dict) and isinstance(payload.get("state"), str):
-                return payload
-        if self._interpreter_missing(result):
-            return {"state": "no_python"}
-        return {"state": "env_unavailable"}
-
-    def _page_for_text_read(self, path: str, offset: int, end_line: int,
-                            line_clamp_bytes: Optional[int] = None,
-                            max_bytes: Optional[int] = None) -> tuple[dict, bool, bool]:
-        """``(page, is_image, ext_binary)`` for a text read. Images and known-binary
-        extensions never inline content: the descriptor is still validated, but only
-        metadata (images) or the magic-byte sample (binaries) crosses the transport."""
-        is_image = self._is_image(path)
-        ext_binary = has_binary_extension(path)
-        if is_image:
-            page = self._read_regular_file_page(path, 1, 0, metadata_only=True, max_bytes=max_bytes)
-        elif ext_binary:
-            page = self._read_regular_file_page(path, 1, 0, max_bytes=max_bytes)  # sample only, no line scan
-        else:
-            page = self._read_regular_file_page(
-                path, offset, end_line, line_clamp_bytes=line_clamp_bytes, max_bytes=max_bytes)
-        return page, is_image, ext_binary
-
-    def _page_error(self, path: str, page: dict) -> Optional[ReadResult]:
-        """ReadResult for a safe-reader state no reader can proceed from (interpreter
-        missing, environment unavailable, non-regular file, OS error); None for
-        ``regular``/``missing``/``too_large``, which each reader handles itself."""
-        state = page.get("state")
-        if state == "no_python":
-            return ReadResult(error=_SAFE_FILE_READER_PYTHON_ERROR)
-        if state == "env_unavailable":
-            return self._env_unavailable_error(path)
-        if state == "not_regular":
-            return self._not_regular_error(path, page.get("kind"))
-        if state == "error":
-            return ReadResult(error=f"Failed to read file: {page.get('message', 'unknown error')}")
-        return None
-
-    @staticmethod
-    def _page_int(page: dict, key: str) -> int:
-        value = page.get(key, 0)
-        return value if isinstance(value, int) and not isinstance(value, bool) else 0
-
-    @staticmethod
-    def _page_bytes(page: dict, key: str) -> Optional[bytes]:
-        """Decode one base64 field of a safe-reader page; None when malformed."""
-        value = page.get(key, "")
-        if not isinstance(value, str):
-            return None
-        try:
-            return base64.b64decode(value, validate=True)
-        except (ValueError, binascii.Error):
-            return None
+    def _detect_binary(self, path: str) -> tuple[bool, Optional[bytes]]:
+        """``(is_binary, sample_bytes)`` — byte-layer detection when the transport
+        allows (base64 sample), else the legacy text heuristic (sample is None)."""
+        sample_bytes = self._sample_file_bytes(path)
+        if sample_bytes is not None:
+            ext_binary = has_binary_extension(path)
+            return ext_binary or self._is_likely_binary_bytes(sample_bytes), sample_bytes
+        sample_output = _strip_terminal_fence_leaks(self._head(path, 1000).stdout)
+        return self._is_likely_binary(path, sample_output), None
 
     # UTF-16 rescue: trust a BOM first, then zero-byte PARITY (not density, so
     # mixed Latin/CJK still detects): zeros at odd indices → UTF-16 LE, at even
@@ -962,24 +770,21 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
                         file_size: int) -> Optional[ReadResult]:
         """Read ``path`` as UTF-16 transcoded to UTF-8, or None (caller falls back
         to the binary-file error). Skips known-binary extensions and files over
-        10 MiB. ``path`` must already be expanded. Same descriptor discipline as
-        ``_read_regular_file_page``: open O_NONBLOCK, fstat, S_ISREG, then read that fd."""
+        10 MiB. ``path`` must already be expanded."""
         if has_binary_extension(path) or file_size > self._UTF16_MAX_BYTES:
             return None
         snippet = (
-            "import sys, json, os, stat\n"
-            f"p = {self._python_path(path)!r}\n"
+            "import sys, json, os\n"
+            f"p = {json.dumps(path)}\n"
             f"offset = {int(offset)}\n"
             f"limit = {int(limit)}\n"
             f"MAX = {self._UTF16_MAX_BYTES}\n"
             f"SAMPLE = {self._UTF16_SAMPLE_BYTES}\n"
             "try:\n"
-            "    fd = os.open(p, os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0)"
-            " | getattr(os, 'O_NOCTTY', 0) | getattr(os, 'O_BINARY', 0))\n"
-            "    with os.fdopen(fd, 'rb') as f:\n"
-            "        st = os.fstat(f.fileno())\n"
-            "        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX:\n"
-            "            print('HERMES_UTF16:NO'); sys.exit(0)\n"
+            "    size = os.path.getsize(p)\n"
+            "    if size > MAX:\n"
+            "        print('HERMES_UTF16:NO'); sys.exit(0)\n"
+            "    with open(p, 'rb') as f:\n"
             "        data = f.read()\n"
             "    sample = data[:SAMPLE]\n"
             "    enc = None\n"
@@ -1035,7 +840,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             hint_parts.append(
                 f"Use offset={end_line + 1} to continue reading "
                 f"(showing {offset}-{end_line} of {total_lines} lines)")
-        from tools.tool_output_limits import get_max_line_length
+        from tools.results import get_max_line_length
         max_line_length = get_max_line_length()
         truncated_lines = any(len(line) > max_line_length for line in content.split('\n'))
         return ReadResult(
@@ -1047,46 +852,92 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         """Read a file with pagination, binary detection, and line numbers.
 
         ``offset`` is 1-indexed; ``limit`` is clamped by ``normalize_read_pagination``.
-        On a local POSIX environment the read never touches the shell
-        (``_read_file_native``); everywhere else one Python snippet in the target
-        environment answers every question the read needs through a single validated
-        descriptor (``_read_file_shell``). Both paths produce identical results.
+        One shell round-trip answers every question the read needs (existence, size,
+        binary sample, page, line count, trailing newline; see ``_read_probe_cmd``).
+        An unparseable reply falls back to ``_read_file_sequential`` (one probe per
+        question), so an exotic shell can never do worse than before. On a local
+        POSIX environment the read never touches the shell (``_read_file_native``).
         """
         path = self._expand_path(path)  # before shell escaping: ~ doesn't expand in quotes
         offset, limit = normalize_read_pagination(offset, limit)
+
         if self._native_read_enabled():
             return self._read_file_native(path, offset, limit)
-        return self._read_file_shell(path, offset, limit)
 
-    def _read_file_shell(self, path: str, offset: int, limit: int) -> ReadResult:
-        """``read_file`` over the backend's Python (``path`` expanded, pagination
-        normalized): one ``_read_regular_file_page`` round-trip, then the shared
-        binary / UTF-16 / assembly steps."""
-        from tools.tool_output_limits import get_max_line_length
+        # Images / known-binary extensions never inline content; the sequential
+        # path stops at the probes for them, so don't stream their bytes.
+        if self._is_image(path) or has_binary_extension(path):
+            return self._read_file_sequential(path, offset, limit)
+
+        from tools.results import get_max_line_length
+        line_clamp_bytes = 4 * get_max_line_length() + 1
         end_line = offset + limit - 1
-        page, is_image, ext_binary = self._page_for_text_read(
-            path, offset, end_line, line_clamp_bytes=4 * get_max_line_length() + 1)
-        failure = self._page_error(path, page)
-        if failure is not None:
-            return failure
-        if page["state"] == "missing":
-            return self._read_file_missing(path, offset, limit)
-        file_size = self._page_int(page, "file_size")
-        if is_image:
-            return self._image_redirect_result(file_size)
-        sample_bytes = self._page_bytes(page, "sample")
-        page_bytes = self._page_bytes(page, "page")
-        if sample_bytes is None or page_bytes is None:
-            return ReadResult(error=_SAFE_READER_BAD_PAYLOAD)
-        if ext_binary or self._is_likely_binary_bytes(sample_bytes):
+        sentinel = _new_sentinel(_READ_SENTINEL_PREFIX)
+        probe = self._exec(self._read_probe_cmd(path, offset, end_line, line_clamp_bytes, sentinel))
+        output = probe.stdout or ""
+
+        if sentinel not in output:
+            # Single-line replies: the path is missing or not a regular file.
+            marker = _strip_terminal_fence_leaks(output).strip()
+            if marker == MISSING_SENTINEL:
+                return self._read_file_missing(path, offset, limit)
+            if marker == NOT_REGULAR_SENTINEL:
+                return self._not_regular_error(path)
+            logger.debug(
+                "read_file: compound probe reply for %s has no sentinel "
+                "(exit %s, %d chars); falling back to sequential probes",
+                path, probe.exit_code, len(output))
+            return self._read_file_sequential(path, offset, limit)
+
+        segments = _split_segments(output, sentinel)
+        if probe.exit_code != 0 or len(segments) != 6:
+            logger.debug(
+                "read_file: compound probe for %s returned exit %s with %d "
+                "segments (want 6); falling back to sequential probes",
+                path, probe.exit_code, len(segments))
+            return self._read_file_sequential(path, offset, limit)
+        size_seg, sample_seg, page_seg, wc_seg, tail_seg, status_seg = segments
+
+        status = _strip_terminal_fence_leaks(status_seg).split()
+        try:
+            sample_rc, read_rc = int(status[0]), int(status[1])
+        except (IndexError, ValueError):
+            logger.debug(
+                "read_file: compound probe for %s has unparseable status %r; "
+                "falling back to sequential probes", path, status_seg[-40:])
+            return self._read_file_sequential(path, offset, limit)
+
+        try:
+            file_size = int(_strip_terminal_fence_leaks(size_seg).strip())
+        except ValueError:
+            file_size = 0
+
+        # Byte-layer binary detection when base64 was available, else the legacy
+        # text heuristic over a plain sample (one extra round-trip, shells without base64).
+        sample_bytes = self._decode_base64_sample(sample_seg) if sample_rc == 0 else None
+        if sample_bytes is not None:
+            is_binary = self._is_likely_binary_bytes(sample_bytes)
+        else:
+            logger.debug(
+                "read_file: no usable base64 sample for %s (base64 exit %s); "
+                "paying one extra round-trip for the text heuristic", path, sample_rc)
+            sample_output = _strip_terminal_fence_leaks(self._head(path, 1000).stdout)
+            is_binary = self._is_likely_binary(path, sample_output)
+        if is_binary:
             return self._read_binary_file(path, offset, limit, file_size, sample_bytes)
-        # The page holds the lines exactly as stored (no ``cut`` newline artifact),
-        # so there is nothing for ``file_ends_with_newline`` to correct.
-        read_output = _strip_terminal_fence_leaks(page_bytes.decode("utf-8", errors="replace"))
+
+        if read_rc != 0:
+            return ReadResult(error=f"Failed to read file: {_strip_terminal_fence_leaks(page_seg)}")
+        read_output = _strip_terminal_fence_leaks(page_seg)
+        try:
+            total_lines = int(_strip_terminal_fence_leaks(wc_seg).strip())
+        except ValueError:
+            total_lines = 0
+        tail_flag = _strip_terminal_fence_leaks(tail_seg).strip()
+        file_ends_with_newline = tail_flag == "1" if tail_flag in ("0", "1") else None
         return self._assemble_read_result(
-            read_output, offset=offset, end_line=end_line,
-            total_lines=self._page_int(page, "total_lines"), file_size=file_size,
-            file_ends_with_newline=None)
+            read_output, offset=offset, end_line=end_line, total_lines=total_lines,
+            file_size=file_size, file_ends_with_newline=file_ends_with_newline)
 
     def _native_read_enabled(self) -> bool:
         """Whether ``read_file`` and ``search_files`` may bypass the shell: only POSIX + a backend whose
@@ -1118,39 +969,33 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
 
         full = path if os.path.isabs(path) else os.path.join(
             getattr(self.env, "cwd", None) or self.cwd, path)
-        flags = (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
-                 | getattr(os, "O_NOCTTY", 0) | getattr(os, "O_BINARY", 0))
         try:
-            fd = os.open(full, flags)
+            st = os.stat(full)
         except (FileNotFoundError, NotADirectoryError):
-            if os.path.islink(full):  # dangling: an entry, not an absent path (``_read_regular_file_page``)
+            if os.path.islink(full):  # dangling: an entry, not an absent path (``_probe_regular_file``)
                 return self._not_regular_error(path)
             return self._read_file_missing(path, offset, limit)
         except OSError:
-            return self._read_file_shell(path, offset, limit)
+            return self._read_file_sequential(path, offset, limit)
+        if not _stat.S_ISREG(st.st_mode):
+            return self._not_regular_error(path)
+        file_size = st.st_size
+        if self._is_image(path):
+            return self._image_redirect_result(file_size)
+
+        from tools.results import get_max_line_length
+        clamp = 4 * get_max_line_length() + 1
+        end_line = offset + limit - 1
+
+        page: list[bytes] = []
+        total_lines = 0
+        lineno = 1              # the line currently being scanned
+        kept = bytearray()      # first ``clamp`` bytes of that line
+        have_partial = False    # that line has bytes but no newline yet
+        last_byte = b""
+        digest = hashlib.sha256()
         try:
-            # Validate the exact descriptor that will be read. A separate stat(path)
-            # followed by open(path) lets an attacker swap a regular file for a FIFO
-            # or device in-between; O_NONBLOCK keeps even that open from stalling.
-            st = os.fstat(fd)
-            if not _stat.S_ISREG(st.st_mode):
-                return self._not_regular_error(path, _file_kind(st.st_mode))
-            file_size = st.st_size
-            if self._is_image(path):
-                return self._image_redirect_result(file_size)
-
-            from tools.tool_output_limits import get_max_line_length
-            clamp = 4 * get_max_line_length() + 1
-            end_line = offset + limit - 1
-
-            page: list[bytes] = []
-            total_lines = 0
-            lineno = 1              # the line currently being scanned
-            kept = bytearray()      # first ``clamp`` bytes of that line
-            have_partial = False    # that line has bytes but no newline yet
-            digest = hashlib.sha256()
-            with os.fdopen(fd, "rb") as fh:
-                fd = None  # fh owns the descriptor from this point.
+            with open(full, "rb") as fh:
                 sample = fh.read(1000)
                 ext_binary = has_binary_extension(path)
                 if ext_binary or self._is_likely_binary_bytes(sample):
@@ -1161,8 +1006,9 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
                     if not chunk:
                         break
                     digest.update(chunk)
+                    last_byte = chunk[-1:]
                     if lineno > end_line:
-                        # Past the window: only the line count
+                        # Past the window: only the line count and trailing byte
                         # are needed, so let memchr do it instead of per-line work.
                         total_lines += chunk.count(b"\n")
                         have_partial = chunk[-1:] != b"\n"
@@ -1186,28 +1032,16 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
                         lineno += 1
                         pos = nl + 1
         except OSError:
-            return self._read_file_shell(path, offset, limit)
-        finally:
-            if fd is not None:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-        if have_partial:
-            # ``wc -l`` counts separators, not a final unterminated line. Keep
-            # pagination/hints aligned with what `sed` exposes to the caller.
-            total_lines += 1
-            if offset <= lineno <= end_line:
-                # ``sed`` prints a final line that lacks a newline; ``cut`` adds one.
-                page.append(bytes(kept) + b"\n")
+            return self._read_file_sequential(path, offset, limit)
+        if have_partial and offset <= lineno <= end_line:
+            # ``sed`` prints a final line that lacks a newline; ``cut`` adds one.
+            page.append(bytes(kept) + b"\n")
 
         read_output = _strip_terminal_fence_leaks(b"".join(page).decode("utf-8", errors="replace"))
         result = self._assemble_read_result(
             read_output, offset=offset, end_line=end_line, total_lines=total_lines,
             file_size=file_size,
-            # This reader already counts a final unterminated line. The flag is
-            # only for callers whose total came from a newline count.
-            file_ends_with_newline=None)
+            file_ends_with_newline=(last_byte == b"\n") if file_size else None)
         result._snapshot = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, digest.digest())
         return result
 
@@ -1218,6 +1052,31 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             hint=(
                 "Image file detected. Automatically redirected to vision_analyze tool. "
                 "Use vision_analyze with this file path to inspect the image contents."))
+
+    def _read_probe_cmd(self, path: str, offset: int, end_line: int,
+                        line_clamp_bytes: int, sentinel: str) -> str:
+        """One shell command answering every question ``read_file`` asks: six
+        segments each closed by a ``sentinel`` line — byte size, base64 of the first
+        1000 bytes, the ``sed | cut`` page, ``wc -l``, whether the last byte is a
+        newline, then the base64 and page pipeline statuses. Probes run only inside
+        ``[ -f ]`` (stat-not-open, like ``_probe_regular_file``) so a FIFO/device never
+        reaches ``head``/``sed``. A missing path echoes ``MISSING_SENTINEL`` (a compound
+        command only reports its last status). Every stage silences stderr: the local
+        backend merges stderr into stdout and a stray diagnostic would land inside a
+        segment. The byte clamp is ``4 * max_line_length + 1``; see ``_read_file_sequential``."""
+        arg = self._escape_shell_arg(path)
+        mark = f"echo {sentinel}"
+        return (
+            f"if [ -f {arg} ]; then "
+            f"wc -c < {arg} 2>/dev/null; {mark}; "
+            f"head -c 1000 {arg} 2>/dev/null | base64 2>/dev/null; __hs=$?; {mark}; "
+            f"sed -n '{offset},{end_line}p' {arg} 2>/dev/null"
+            f" | cut -b1-{line_clamp_bytes} 2>/dev/null; __hr=$?; {mark}; "
+            f"wc -l < {arg} 2>/dev/null; {mark}; "
+            f"tail -c 1 {arg} 2>/dev/null | wc -l; {mark}; "
+            f'echo "$__hs $__hr"; '
+            f"elif [ -e {arg} ] || [ -L {arg} ]; then echo {NOT_REGULAR_SENTINEL}; "
+            f"else echo {MISSING_SENTINEL}; fi")
 
     def _read_file_missing(self, path: str, offset: int, limit: int) -> ReadResult:
         """Not-found recovery shared by every read path. Unicode-equivalent spellings
@@ -1253,6 +1112,56 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             is_binary=True, file_size=file_size,
             error=describe_binary_file(sample_bytes, file_size))
 
+    def _read_file_sequential(self, path: str, offset: int, limit: int) -> ReadResult:
+        """One-probe-per-call read: the pre-compound form, kept as fallback for
+        image / known-binary extensions and unparseable compound replies. ``path`` is
+        already expanded and ``offset``/``limit`` normalized."""
+        file_size, status = self._probe_regular_file(path)
+        if status == "missing":
+            return self._read_file_missing(path, offset, limit)
+        if status == "not_regular":
+            return self._not_regular_error(path)
+        if status not in ("ok", "bad_size"):
+            return self._env_unavailable_error(path, status)
+        if self._is_image(path):  # never inlined — redirect to the vision tool
+            return self._image_redirect_result(file_size)
+        is_binary, sample_bytes = self._detect_binary(path)
+        if is_binary:
+            return self._read_binary_file(path, offset, limit, file_size, sample_bytes)
+
+        # Clamp each line to a byte budget IN THE SHELL so a 400MB single-line file
+        # never crosses the exec transport. 4*max+1 BYTES (not max+1): ``cut -b`` can
+        # split a multibyte codepoint, and a tighter byte clamp would yield fewer
+        # CHARS than max so the Python clamp in _add_line_numbers would never fire
+        # (silent truncation). UTF-8 codepoints are ≤4 bytes, so every over-long
+        # line still trips the char clamp, which also drops a boundary-split U+FFFD.
+        from tools.results import get_max_line_length
+        line_clamp_bytes = 4 * get_max_line_length() + 1
+        end_line = offset + limit - 1
+        read_result = self._exec(
+            f"sed -n '{offset},{end_line}p' {self._escape_shell_arg(path)}"
+            f" | cut -b1-{line_clamp_bytes}")
+        if read_result.exit_code != 0:
+            return ReadResult(error=f"Failed to read file: {read_result.stdout}")
+        read_output = _strip_terminal_fence_leaks(read_result.stdout)
+
+        wc_result = self._exec(f"wc -l < {self._escape_shell_arg(path)}")
+        try:
+            total_lines = int(_strip_terminal_fence_leaks(wc_result.stdout).strip())
+        except ValueError:
+            total_lines = 0
+
+        # Only the page reaching the file's final line can carry the ``cut`` newline
+        # artifact (see _assemble_read_result); probe the last byte just for that case.
+        file_ends_with_newline: Optional[bool] = None
+        if not total_lines > end_line and read_output.endswith('\n'):
+            tail_result = self._exec(f"tail -c 1 {self._escape_shell_arg(path)} | wc -l")
+            if tail_result.exit_code == 0:
+                file_ends_with_newline = _strip_terminal_fence_leaks(tail_result.stdout).strip() != "0"
+        return self._assemble_read_result(
+            read_output, offset=offset, end_line=end_line, total_lines=total_lines,
+            file_size=file_size, file_ends_with_newline=file_ends_with_newline)
+
     def _assemble_read_result(self, read_output: str, *, offset: int, end_line: int,
                               total_lines: int, file_size: int,
                               file_ends_with_newline: Optional[bool]) -> ReadResult:
@@ -1262,8 +1171,8 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         None when the caller could not tell (artifact left alone, as before)."""
         # ``wc -l`` counts newlines, not lines: a nonempty file whose last byte
         # is not a newline holds one more line than the count (#3907). Adjust
-        # here so total_lines, truncation, and the past-EOF guard agree on every
-        # read path.
+        # here — the single choke point — so total_lines, truncation, and the
+        # past-EOF guard agree on every read path (compound, sequential, native).
         if file_size > 0 and file_ends_with_newline is False:
             total_lines += 1
         if offset == 1:  # only the first chunk can carry a BOM (byte 0)
@@ -1288,7 +1197,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
                     f"Note: offset {offset} is beyond the end of the file "
                     f"({total_lines} lines total). Retry with offset <= "
                     f"{total_lines}."))
-        from tools.tool_output_limits import get_max_line_length
+        from tools.results import get_max_line_length
         max_line_length = get_max_line_length()
         truncated_lines = any(len(line) > max_line_length for line in read_output.split('\n'))
         return ReadResult(
@@ -1355,68 +1264,78 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
                           similar_files=[fp for _, fp in scored[:5]])
 
     def read_file_raw(self, path: str) -> ReadResult:
-        """Whole file as a plain string (no pagination/line numbers/clamping) through
-        the same validated descriptor as ``read_file``; patch/V4A rely on it."""
+        """Whole file as a plain string (no pagination/line numbers/clamping)."""
         path = self._expand_path(path)
-        page, is_image, ext_binary = self._page_for_text_read(
-            path, 1, _THROUGH_EOF, max_bytes=_RAW_READ_MAX_BYTES)
-        failure = self._page_error(path, page)
-        if failure is not None:
-            return failure
-        if page["state"] == "missing":
+        file_size, status = self._probe_regular_file(path)
+        if status == "missing":
             return self._suggest_similar_files(path)
-        file_size = self._page_int(page, "file_size")
-        if page["state"] == "too_large":
+        if status == "not_regular":
+            return self._not_regular_error(path)
+        if status not in ("ok", "bad_size"):
+            return self._env_unavailable_error(path, status)
+        if self._is_image(path):
+            return ReadResult(is_image=True, is_binary=True, file_size=file_size)
+        is_binary, sample_bytes = self._detect_binary(path)
+        if is_binary:
+            return ReadResult(is_binary=True, file_size=file_size, error=describe_binary_file(sample_bytes, file_size))
+        if file_size > _RAW_READ_MAX_BYTES:
             return ReadResult(
                 file_size=file_size, _too_large=True,
                 error=(f"File is too large ({file_size:,} bytes, limit is "
                        f"{_RAW_READ_MAX_BYTES:,}). Read a range with offset/limit instead."))
-        if is_image:
-            return ReadResult(is_image=True, is_binary=True, file_size=file_size)
-        sample_bytes = self._page_bytes(page, "sample")
-        content_bytes = self._page_bytes(page, "page")
-        if sample_bytes is None or content_bytes is None:
-            return ReadResult(error=_SAFE_READER_BAD_PAYLOAD)
-        if ext_binary or self._is_likely_binary_bytes(sample_bytes):
-            return ReadResult(is_binary=True, file_size=file_size,
-                              error=describe_binary_file(sample_bytes, file_size))
-        # V4A writes this back, so surrogateescape, not errors="replace": it is the exact
-        # inverse of write_file's encode, so any byte UTF-8 cannot decode survives the
-        # round-trip instead of being persisted as U+FFFD (#79178).
+        data, failed = self._read_exact_bytes(path, max_bytes=_RAW_READ_MAX_BYTES)
+        if data is None:
+            err_out = failed.stdout if failed is not None else "unknown error"
+            return ReadResult(error=f"Failed to read file: {err_out}",
+                              _too_large=isinstance(failed, _TooLarge))
+        # V4A writes this back, so no display cleanup (nothing has emitted the __HERMES_FENCE_ wrapper it
+        # targets since d684d7ee7e; it can only eat the file's own escape bytes), and surrogateescape
+        # so write_file's encode restores any byte past the sample that UTF-8 cannot decode (#79178).
         # Strip a leading BOM (a phantom U+FEFF defeats an exact first-line match);
         # write_file re-probes disk and restores it.
-        raw_content, _ = _strip_bom(content_bytes.decode("utf-8", "surrogateescape"))
+        raw_content, _ = _strip_bom(data.decode("utf-8", "surrogateescape"))
         return ReadResult(content=raw_content, file_size=file_size,
-                          _content_sha256=hashlib.sha256(content_bytes).hexdigest())
+                          _content_sha256=hashlib.sha256(data).hexdigest())
 
     def read_file_bytes(self, path: str, max_bytes: Optional[int] = None) -> ReadResult:
-        """Binary-safe bytes (as base64) through one validated descriptor. ``max_bytes``
-        is enforced against the descriptor's size before any byte is exported."""
+        """Read binary-safe bytes (as base64) from any shell-backed environment."""
         path = self._expand_path(path)
-        page = self._read_regular_file_page(path, 1, _THROUGH_EOF, max_bytes=max_bytes)
-        failure = self._page_error(path, page)
-        if failure is not None:
-            return failure
-        if page["state"] == "missing":
+        file_size, status = self._probe_regular_file(path)
+        if status == "missing":
             return ReadResult(error=f"File not found: {path}", not_found=True)
-        file_size = self._page_int(page, "file_size")
-        if page["state"] == "too_large":
+        if status == "not_regular":
+            return self._not_regular_error(path)
+        if status not in ("ok", "bad_size"):
+            return self._env_unavailable_error(path, status)
+        if status == "bad_size":
+            return ReadResult(error=f"Could not determine file size: {path}")
+        if max_bytes is not None and file_size > max_bytes:
             return ReadResult(
                 file_size=file_size,
                 error=f"File is too large ({file_size:,} bytes, limit is {max_bytes:,})")
-        if self._page_bytes(page, "page") is None:
+        encoded = self._exec(f"base64 < {self._escape_shell_arg(path)}")
+        if encoded.exit_code != 0:
+            return ReadResult(error=f"Failed to read binary file: {encoded.stdout}")
+        compact = "".join(_strip_terminal_fence_leaks(encoded.stdout).split())
+        try:
+            base64.b64decode(compact, validate=True)
+        except (ValueError, binascii.Error):
             return ReadResult(error=f"Backend returned invalid binary data for: {path}")
-        return ReadResult(base64_content=page["page"], file_size=file_size, is_binary=True)
+        return ReadResult(base64_content=compact, file_size=file_size, is_binary=True)
+
+    def entry_write_denied(self, path: str, verb: str) -> Optional[str]:
+        """Why deleting or moving the directory entry ``path`` is refused, or None. An entry operation removes
+        the entry itself (a symlink, not its target), so the guards vet the entry as well as the target it
+        resolves to. V4A validation calls this too, so a refused entry fails the patch before anything applies."""
+        return get_write_denied_error(self._expand_path(path), verb=verb, entry=True)
 
     def delete_file(self, path: str) -> WriteResult:
         """Delete a single file (directories rejected) via the backend's ``python -c``
         so one code path works on local/docker/ssh AND Windows shells (no ``rm``)."""
-        path = self._expand_path(path)
-        # Delete removes the directory entry (a symlink itself, not its target), so
-        # the guards vet the entry as well as the target it resolves to.
-        denied = get_write_denied_error(path, verb="Delete", entry=True)
+        denied = self.entry_write_denied(path, verb="Delete")
         if denied:
             return WriteResult(error=denied)
+        path = self._expand_path(path)
         # Path baked in via repr() for shell-independent quoting; no
         # ``unlink(missing_ok=True)`` (a 3.7 remote interpreter lacks it).
         snippet = (
@@ -1449,13 +1368,12 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         return WriteResult()
 
     def move_file(self, src: str, dst: str) -> WriteResult:
-        src = self._expand_path(src)
-        dst = self._expand_path(dst)
-        # Entry-level op like delete_file: vet both entries, not just their targets.
         for p in (src, dst):
-            denied = get_write_denied_error(p, verb="Move", entry=True)
+            denied = self.entry_write_denied(p, verb="Move")
             if denied:
                 return WriteResult(error=denied)
+        src = self._expand_path(src)
+        dst = self._expand_path(dst)
         result = self._exec(f"mv {self._escape_shell_arg(src)} {self._escape_shell_arg(dst)}")
         if result.exit_code != 0:
             return WriteResult(error=f"Failed to move {src} -> {dst}: {result.stdout}")
@@ -1672,6 +1590,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         content_verified, verify_error = self._verify_written_hash(path, content_bytes)
         if verify_error is not None:
             return verify_error
+        self._record_tool_write(path, content)
 
         lint_result = self._check_lint_delta(path, pre_content=pre_content, post_content=content)
         # LSP diagnostics are a separate channel, fired only when the syntax tier is
@@ -1739,7 +1658,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             return PatchResult(error=denied)
         data, failed = self._read_exact_bytes(path)
         if data is None:
-            return PatchResult(error=failed.cwd_error or f"Failed to read file: {path}")
+            return PatchResult(error=(failed.cwd_error if failed is not None else None) or f"Failed to read file: {path}")
         # Every line the replacement does not touch is written back, so read the exact bytes;
         # surrogateescape lets write_file restore any byte UTF-8 cannot decode (#79178).
         # Match and diff on BOM-stripped content (a phantom U+FEFF defeats an exact

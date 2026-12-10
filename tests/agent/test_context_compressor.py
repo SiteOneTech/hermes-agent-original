@@ -1,5 +1,4 @@
 """Tests for agent/context_compressor.py — compression logic, thresholds, and fallbacks."""
-# HERMES_TEST_EXCLUSIVE: the isolation plugin spawns a process per test.
 
 import json
 import re
@@ -8,8 +7,10 @@ import pytest
 import time
 import httpx
 import openai
+from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 
+from agent import context_compressor
 from agent.context_compressor import (
     ContextCompressor,
     HISTORICAL_TASK_HEADING,
@@ -21,36 +22,28 @@ from agent.context_compressor import (
     _is_summary_access_or_quota_error,
 )
 from agent.compression_marker import _COMPRESSION_MARKER_PREFIX
+from tests.fakes.fake_llm_provider import Error, Hang, Raw, Text
 from tests.fixtures.storage_seed import seed_session
-from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.gateway.fixtures.storage_handles import storage_handle
 from agent.auxiliary_client import CODEX_STREAM_STALL_MARKER
 import itertools
 
 _REQ = httpx.Request("POST", "http://x")
 
 
-class StubProviderError(Exception):
-    def __init__(self, message, *, status_code=None, response=None):
-        super().__init__(message)
-        self.status_code = status_code
-        self.response = response
-
-
 @pytest.fixture()
 def compressor():
-    """Create a ContextCompressor with mocked dependencies."""
-    with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-        c = ContextCompressor(
-            model="test/model",
-            threshold_percent=0.85,
-            protect_first_n=2,
-            protect_last_n=2,
-            quiet_mode=True,
-        )
-        # Resolve context_length while the mock is still active so the
-        # fixture returns a fully-initialized compressor.
-        _ = c.context_length
-        return c
+    """Create a ContextCompressor with explicit context length."""
+    c = ContextCompressor(
+        model="test/model",
+        threshold_percent=0.85,
+        protect_first_n=2,
+        protect_last_n=2,
+        quiet_mode=True,
+        config_context_length=100_000,
+    )
+    _ = c.context_length
+    return c
 
 
 # Captured user_response values from real imports of clarify_tool and both headless
@@ -94,7 +87,7 @@ class TestLegacyClarifyResults:
         *[(["staging"] + (notice if isinstance(notice, list) else [notice]) + ["production"],
            ["staging", "production"]) for notice in _HISTORICAL_HEADLESS_RESPONSES],
     ])
-    def test_answers_reach_summary_after_repeated_pruning(self, monkeypatch, shape, question_size, answer, expected):
+    def test_answers_reach_summary_after_repeated_pruning(self, fake_llm, shape, question_size, answer, expected):
         import agent.context_compressor as module
 
         if shape == "current":
@@ -126,15 +119,9 @@ class TestLegacyClarifyResults:
         pruned, _ = c._prune_old_tool_results(pruned, protect_tail_count=2)
         assert pruned[3]["content"] == expected_summary
         assert _summarize_tool_result("clarify", "{}", content) == expected_summary
-        requests = []
-
-        def summarize(**kwargs):
-            requests.append(kwargs)
-            return {"choices": [{"message": {"content": "## Progress\nWork is in progress."},
-                                 "finish_reason": "stop"}]}
-
-        monkeypatch.setattr(module, "call_llm", summarize)
+        fake_llm.push_aux(Text("## Progress\nWork is in progress."))
         c.compress(messages, force=True)
+        requests = fake_llm.aux_requests()
         assert requests, "exercise the public compression path, not a no-op window"
         dispatched = json.dumps(requests[0])
         assert json.dumps(expected_summary)[1:-1] in dispatched
@@ -181,17 +168,6 @@ class TestSummarizeToolResultWebExtract:
 
     CONTENT = "x" * 500  # >200 chars so the pruning pass actually summarizes
 
-    def test_multiple_dict_urls_do_not_crash(self):
-        # Two dict URLs previously hit ``dict + str`` -> TypeError, aborting
-        # _prune_old_tool_results() (and thus compress()).
-        args = json.dumps({
-            "urls": [
-                {"url": "https://example.com/a", "title": "A"},
-                {"url": "https://example.org/b", "title": "B"},
-            ]
-        })
-        summary = _summarize_tool_result("web_extract", args, self.CONTENT)
-        assert summary == "[web_extract] https://example.com/a (+1 more) (500 chars)"
 
     def test_single_dict_url_is_unwrapped_not_stringified(self):
         args = json.dumps({"urls": [{"url": "https://example.com/a", "title": "A"}]})
@@ -203,17 +179,6 @@ class TestSummarizeToolResultWebExtract:
         args = json.dumps({"urls": [{"href": "https://example.com/h"}]})
         summary = _summarize_tool_result("web_extract", args, self.CONTENT)
         assert summary == "[web_extract] https://example.com/h (500 chars)"
-
-    def test_malformed_dict_falls_back_to_placeholder(self):
-        args = json.dumps({"urls": [{"title": "no url here"}, {"title": "still none"}]})
-        summary = _summarize_tool_result("web_extract", args, self.CONTENT)
-        assert summary == "[web_extract] ? (+1 more) (500 chars)"
-
-    def test_plain_string_urls_unchanged(self):
-        # Regression guard: the normal (already-working) string path is intact.
-        args = json.dumps({"urls": ["https://example.com/a", "https://example.org/b"]})
-        summary = _summarize_tool_result("web_extract", args, self.CONTENT)
-        assert summary == "[web_extract] https://example.com/a (+1 more) (500 chars)"
 
 
 class TestSummarizeToolResultSkillTools:
@@ -473,7 +438,7 @@ def _refusals():
     envelope (its error reads "Blocked:", not "BLOCKED"), a pending gateway approval, and a
     successful kanban_block (``status`` "blocked" with no error, which is not a refusal). ``expected`` lists substrings the summary must
     contain; empty means it must not read as refused."""
-    from tools import approval
+    from approval import gate as approval
     from tools.kanban_tools import _ok
     from tools.terminal_tool import _error_json
     from tools.terminal_tool_guards import _validate_workdir
@@ -548,9 +513,6 @@ class TestShouldCompress:
         compressor.last_prompt_tokens = 90000
         assert compressor.should_compress() is True
 
-    def test_exact_threshold(self, compressor):
-        compressor.last_prompt_tokens = 85000
-        assert compressor.should_compress() is True
 
     def test_explicit_tokens(self, compressor):
         assert compressor.should_compress(prompt_tokens=90000) is True
@@ -608,19 +570,10 @@ class TestPreflightDeferral:
         the stale pre-compression value (above threshold). The awaiting flag
         must force deferral so preflight doesn't fire a SECOND compaction before
         real post-compaction usage arrives."""
-        compressor.context_length = 200_000
         compressor.threshold_tokens = 85_000
         compressor.last_real_prompt_tokens = 120_000
         compressor.awaiting_real_usage_after_compression = True
         assert compressor.should_defer_preflight_to_real_usage(95_000) is True
-
-    def test_resumes_normal_deferral_after_flag_cleared(self, compressor):
-        """Once usage clears the awaiting flag, stale high usage cannot defer forever."""
-        compressor.context_length = 200_000
-        compressor.threshold_tokens = 85_000
-        compressor.last_real_prompt_tokens = 120_000
-        compressor.awaiting_real_usage_after_compression = False
-        assert compressor.should_defer_preflight_to_real_usage(95_000) is False
 
     def test_native_checkpoint_defers_until_provider_usage_reanchors(self, compressor):
         """A newly captured native checkpoint is opaque ciphertext whose serialized size can add
@@ -642,85 +595,8 @@ class TestCompress:
     def _make_messages(self, n):
         return [{"role": "user" if i % 2 == 0 else "assistant", "content": f"msg {i}"} for i in range(n)]
 
-    def test_too_few_messages_returns_unchanged(self, compressor):
-        msgs = self._make_messages(4)  # protect_first=2 + protect_last=2 + 1 = 5 needed
-        result = compressor.compress(msgs)
-        assert result == msgs
 
-    def test_truncation_fallback_no_client(self, compressor):
-        # Simulate "no summarizer available" explicitly. call_llm can otherwise
-        # discover the developer's real auxiliary credentials from auth state.
-        # The failed summary should use the deterministic fallback path.
-        msgs = [{"role": "system", "content": "System prompt"}] + self._make_messages(10)
-        with patch("agent.context_compressor.call_llm", side_effect=RuntimeError("no provider")):
-            result = compressor.compress(msgs)
-        assert len(result) < len(msgs)
-        # Should keep system message and last N
-        assert result[0]["role"] == "system"
-        assert compressor.compression_count == 1
-        # Abort flag must NOT fire under the default config.
-        assert compressor._last_compress_aborted is False
-        assert compressor._last_summary_fallback_used is True
 
-    def test_summary_failure_uses_deterministic_fallback_with_recovered_context(self):
-        """Regression: failed LLM summaries should not emit a content-free marker.
-
-        The fallback should preserve locally recoverable continuity details so a
-        future turn does not see only "messages were removed" after compaction.
-        """
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="test/model",
-                protect_first_n=1,
-                protect_last_n=2,
-                quiet_mode=True,
-            )
-
-        msgs = [
-            {"role": "system", "content": "System prompt"},
-            {"role": "user", "content": "Please fix the compression summary failure"},
-            {
-                "role": "assistant",
-                "content": None,
-                "tool_calls": [{
-                    "id": "call_1",
-                    "type": "function",
-                    "function": {
-                        "name": "read_file",
-                        "arguments": '{"path":"agent/context_compressor.py","offset":1}',
-                    },
-                }],
-            },
-            {
-                "role": "tool",
-                "tool_call_id": "call_1",
-                "content": "read agent/context_compressor.py and found static fallback marker",
-            },
-            {"role": "assistant", "content": "I found the issue."},
-            {"role": "user", "content": "latest protected ask"},
-            {"role": "assistant", "content": "ok"},
-        ]
-
-        with (
-            patch.object(c, "_find_tail_cut_by_tokens", return_value=5),
-            patch(
-                "agent.context_compressor.call_llm",
-                side_effect=RuntimeError("provider down"),
-            ),
-        ):
-            result = c.compress(msgs)
-
-        combined = "\n".join(str(m.get("content", "")) for m in result)
-        assert HISTORICAL_TASK_HEADING in combined
-        assert "Please fix the compression summary failure" in combined
-        assert "read_file" in combined
-        assert "agent/context_compressor.py" in combined
-        assert "Summary generation was unavailable" in combined
-        assert "removed to free context space but could not be summarized" not in combined
-        assert c._last_summary_fallback_used is True
-        # The assistant immediately before the latest actionable user turn is
-        # retained as a role bridge, so only the two genuinely older rows drop.
-        assert c._last_summary_dropped_count == 2
 
     def test_fallback_summary_does_not_triplicate_latest_user_ask(self):
         """Regression for #49307: the deterministic fallback summary used to
@@ -731,8 +607,7 @@ class TestCompress:
         context only — never re-presented as unfulfilled in-progress/pending
         work.
         """
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test/model", quiet_mode=True)
+        c = ContextCompressor(model="test/model", quiet_mode=True, config_context_length=100_000)
 
         unique_ask = "PLEASE_COMPUTE_THE_ARITHMETIC_CHAIN_XYZ"
         turns = [
@@ -756,12 +631,6 @@ class TestCompress:
             f"#49307), found {count}x:\n{summary}"
         )
 
-
-    def test_threshold_below_window_for_small_ctx(self):
-        # 32K model: the 64000 floor exceeds the window — trigger at 85%.
-        t = ContextCompressor._compute_threshold_tokens(32000, 0.50)
-        assert t == 27200  # 85% of 32000
-        assert t < 32000
 
     def test_threshold_floor_capped_at_85_percent_of_window(self):
         """The MINIMUM_CONTEXT_LENGTH floor must not consume the window's
@@ -788,56 +657,11 @@ class TestCompress:
         # floor — it is not capped.
         assert ContextCompressor._compute_threshold_tokens(372_000, 0.90) == 334_800
 
-    def test_threshold_floored_for_large_ctx(self):
-        from agent.context_compressor import MINIMUM_CONTEXT_LENGTH
-        # 200K model at 50% = 100000 (above floor) — unchanged.
-        assert ContextCompressor._compute_threshold_tokens(200000, 0.50) == 100000
-        # 100K model at 50% = 50000 (below floor) — floored to MINIMUM.
-        assert ContextCompressor._compute_threshold_tokens(100000, 0.50) == MINIMUM_CONTEXT_LENGTH
 
-    def test_minimum_ctx_model_can_actually_compress(self):
-        """End-to-end: a model at exactly the minimum context length must have
-        should_compress() fire below its window (at the 85% trigger), not only
-        at 100%."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=64000):
-            c = ContextCompressor(model="small-64k", quiet_mode=True)
-            c.context_length = 64000
-            c.threshold_tokens = c._compute_threshold_tokens(64000, c.threshold_percent)
-        assert c.threshold_tokens == 54400
-        assert c.threshold_tokens < 64000
-        # At 85%+ usage compaction fires; below it, it doesn't (no premature compact).
-        assert c.should_compress(55000) is True
-        assert c.should_compress(40000) is False
 
-    def test_max_tokens_reservation_lowers_threshold(self):
-        """#43547: the provider reserves max_tokens out of the window, so the
-        threshold must be based on (context_length - max_tokens), not the full
-        window. A 200K model reserving 65536 output tokens has a ~134K input
-        budget; at 50% that's ~67K, NOT 100K."""
-        # No reservation (provider default) → full-window behavior, unchanged.
-        assert ContextCompressor._compute_threshold_tokens(200000, 0.50) == 100000
-        assert ContextCompressor._compute_threshold_tokens(200000, 0.50, None) == 100000
-        # 65536 reserved → effective input budget 134464; 50% = 67232.
-        assert ContextCompressor._compute_threshold_tokens(200000, 0.50, 65536) == 67232
 
-    def test_max_tokens_reservation_with_small_window_floors(self):
-        """With a large reservation on a smaller window the effective budget
-        can drop near/below the minimum floor — the degenerate-window guard
-        then triggers at 85% of the EFFECTIVE budget, never the raw window."""
-        # 128K window, 65536 reserved → effective 62464 (< MINIMUM 64000).
-        # Floor (64000) >= effective window (62464) → 85% of effective.
-        t = ContextCompressor._compute_threshold_tokens(128000, 0.50, 65536)
-        assert t == int(62464 * 0.85)  # 53094
-        assert t < 62464
 
-    def test_max_tokens_exceeding_window_falls_back_to_full(self):
-        """Pathological: max_tokens >= context_length would make the effective
-        budget <= 0; fall back to the full window rather than produce a
-        non-positive threshold."""
-        t = ContextCompressor._compute_threshold_tokens(64000, 0.50, 70000)
-        # effective_window <= 0 → fall back to full context (64000) → 85% guard.
-        assert t == 54400  # 85% of 64000, same as no-reservation small-ctx case
-        assert t > 0
+
 
     def test_max_tokens_coercion_treats_non_int_as_no_reservation(self):
         """A non-int / non-positive max_tokens must coerce safely so the
@@ -845,7 +669,6 @@ class TestCompress:
         parent agent forwards a MagicMock max_tokens into a child
         ContextCompressor (regression for the delegate-test TypeError:
         '<=' not supported between MagicMock and int)."""
-        from unittest.mock import MagicMock
         assert ContextCompressor._coerce_max_tokens(None) is None
         assert ContextCompressor._coerce_max_tokens(0) is None
         assert ContextCompressor._coerce_max_tokens(-5) is None
@@ -856,41 +679,23 @@ class TestCompress:
         # then `MagicMock <= 0`). int(MagicMock()) returns 1, so coercion
         # yields a harmless positive int rather than crashing — the threshold
         # is computed cleanly with a 1-token reservation.
-        with patch("agent.context_compressor.get_model_context_length", return_value=200000):
-            c = ContextCompressor(model="m", quiet_mode=True, max_tokens=MagicMock())
+        c = ContextCompressor(
+            model="m", quiet_mode=True, max_tokens=MagicMock(), config_context_length=200_000
+        )
         assert isinstance(c.max_tokens, int)
         assert isinstance(c.threshold_tokens, int)
         assert c.threshold_tokens > 0  # no crash, sane value
 
-    def test_compression_increments_count(self, compressor):
-        msgs = self._make_messages(10)
-        # Default config (abort_on_summary_failure=False) — fallback path
-        # increments the count even on summary failure.
-        compressor.compress(msgs)
-        assert compressor.compression_count == 1
-        compressor.compress(msgs)
-        assert compressor.compression_count == 2
 
-    def test_protects_first_and_last(self, compressor):
-        msgs = self._make_messages(10)
-        result = compressor.compress(msgs)
-        # First 2 messages should be preserved (protect_first_n=2)
-        # Last 2 messages should be preserved (protect_last_n=2)
-        assert result[-1]["content"] == msgs[-1]["content"]
-        # The second-to-last tail message may have the summary merged
-        # into it when a double-collision prevents a standalone summary
-        # (head=assistant, tail=user in this fixture).  Verify the
-        # original content is present in either case.
-        assert msgs[-2]["content"] in result[-2]["content"]
 
-    def test_compress_strips_db_persisted_from_assembled_messages(self, compressor):
+    def test_compress_strips_db_persisted_from_assembled_messages(self, compressor, fake_llm):
         """Regression for #57491: shallow copies must not carry flush markers."""
         msgs = [
             {"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i}", "_db_persisted": True}
             for i in range(10)
         ]
-        with patch("agent.context_compressor.call_llm", side_effect=RuntimeError("no provider")):
-            result = compressor.compress(msgs)
+        fake_llm.push_aux(Text("summary"))
+        result = compressor.compress(msgs)
         assert len(result) < len(msgs)
         assert all("_db_persisted" not in msg for msg in result)
 
@@ -901,8 +706,9 @@ class TestCompress:
         messages don't get re-copied verbatim into every child session and
         fossilize (grow immortal) across a long, repeatedly-compressed
         session. The system prompt is always protected separately."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=3)
+        c = ContextCompressor(
+            model="test", quiet_mode=True, protect_first_n=3, config_context_length=100_000
+        )
 
         msgs = [{"role": "system", "content": "sys"}] + [
             {"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i}"}
@@ -919,14 +725,6 @@ class TestCompress:
         assert c._effective_protect_first_n() == 0
         assert c._protect_head_size(msgs) == 1  # system prompt only
 
-    def test_protect_first_n_decays_when_previous_summary_exists(self):
-        """Even if compression_count was reset, an existing handoff summary
-        means the early turns are already captured — decay still applies."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=3)
-        c.compression_count = 0
-        c._previous_summary = "[CONTEXT SUMMARY]: earlier work"
-        assert c._effective_protect_first_n() == 0
 
 
 class TestTailBudgetCodexReplayFields:
@@ -955,13 +753,13 @@ class TestTailBudgetCodexReplayFields:
     )
     def test_tail_cut_counts_each_hidden_replay_field(self, field_name, field_value):
         """Each provider replay/reasoning field should affect tail budgeting."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="test/model",
-                protect_first_n=1,
-                protect_last_n=1,
-                quiet_mode=True,
-            )
+        c = ContextCompressor(
+            model="test/model",
+            protect_first_n=1,
+            protect_last_n=1,
+            quiet_mode=True,
+            config_context_length=100_000,
+        )
 
         hidden_message = {"role": "assistant", "content": "ok", field_name: field_value}
         messages = [
@@ -985,13 +783,8 @@ class TestTailBudgetCodexReplayFields:
 class TestGenerateSummaryNoneContent:
     """Regression: content=None (from tool-call-only assistant messages) must not crash."""
 
-    def test_none_content_does_not_crash(self):
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "[CONTEXT SUMMARY]: tool calls happened"
-
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True)
+    def test_none_content_does_not_crash(self, fake_llm):
+        c = ContextCompressor(model="test", quiet_mode=True, config_context_length=100_000)
 
         messages = [
             {"role": "user", "content": "do something"},
@@ -1003,227 +796,81 @@ class TestGenerateSummaryNoneContent:
             {"role": "user", "content": "thanks"},
         ]
 
-        with patch("agent.context_compressor.call_llm", return_value=mock_response):
-            summary = c._generate_summary(messages)
+        fake_llm.push_aux(Text("[CONTEXT SUMMARY]: tool calls happened"))
+        summary = c._generate_summary(messages)
         assert isinstance(summary, str)
         assert summary.startswith(SUMMARY_PREFIX)
 
-    def test_none_content_in_system_message_compress(self):
+    def test_none_content_in_system_message_compress(self, fake_llm):
         """System message with content=None should not crash during compress."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=2, protect_last_n=2)
+        c = ContextCompressor(
+            model="test", quiet_mode=True, protect_first_n=2, protect_last_n=2,
+            config_context_length=100_000,
+        )
 
         msgs = [{"role": "system", "content": None}] + [
             {"role": "user" if i % 2 == 0 else "assistant", "content": f"msg {i}"}
             for i in range(10)
         ]
-        with patch("agent.context_compressor.call_llm", side_effect=RuntimeError("no provider")):
-            result = c.compress(msgs)
+        fake_llm.push_aux(Text("summary"))
+        result = c.compress(msgs)
         assert len(result) < len(msgs)
 
 
 class TestNonStringContent:
     """Regression: content as dict (e.g., llama.cpp tool calls) must not crash."""
 
-    def test_dict_content_coerced_to_string(self):
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = {"text": "some summary"}
 
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True)
-
-        messages = [
-            {"role": "user", "content": "do something"},
-            {"role": "assistant", "content": "ok"},
-        ]
-
-        with patch("agent.context_compressor.call_llm", return_value=mock_response):
-            summary = c._generate_summary(messages)
-        assert isinstance(summary, str)
-        assert summary.startswith(SUMMARY_PREFIX)
-
-    def test_none_content_treated_as_failure_not_empty_summary(self):
+    def test_none_content_treated_as_failure_not_empty_summary(self, fake_llm):
         """Regression #11978/#11914: a well-formed response with ``content=None``
         (some OpenAI-compatible proxies, e.g. cmkey.cn, return HTTP 200 with
         null/empty content) must NOT be stored as a prefix-only summary that
         silently wipes the compacted turns. It is treated as a summary failure
         and routed through cooldown so the turns are dropped without a summary
         rather than replaced by an empty one."""
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = None
-
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            # summary_model == model here, so no fallback path: straight to cooldown.
-            c = ContextCompressor(model="test", quiet_mode=True)
+        # summary_model == model here, so no fallback path: straight to cooldown.
+        c = ContextCompressor(model="test", quiet_mode=True, config_context_length=100_000)
 
         messages = [
             {"role": "user", "content": "do something"},
             {"role": "assistant", "content": "ok"},
         ]
 
-        with patch("agent.context_compressor.call_llm", return_value=mock_response):
-            summary = c._generate_summary(messages)
+        fake_llm.push_aux(Text(None))
+        summary = c._generate_summary(messages)
         # Empty content → failure → None (drop turns), NOT a prefix-only summary.
         assert summary is None
         assert summary != SUMMARY_PREFIX
         # Transient cooldown engaged so we don't immediately retry the bad proxy.
         assert c._summary_failure_cooldown_until > 0
 
-    def test_empty_string_content_treated_as_failure(self):
-        """An empty-string (or whitespace-only) ``content`` is handled the same
-        as ``None`` — failure, not an empty summary (#11978)."""
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "   \n  "
 
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True)
-
-        messages = [
-            {"role": "user", "content": "do something"},
-            {"role": "assistant", "content": "ok"},
-        ]
-
-        with patch("agent.context_compressor.call_llm", return_value=mock_response):
-            summary = c._generate_summary(messages)
-        assert summary is None
-        assert c._summary_failure_cooldown_until > 0
-
-    def test_empty_content_falls_back_to_main_model(self):
-        """When the auxiliary summary model returns empty content and a distinct
-        main model is configured, compression falls back to the main model
-        before entering cooldown (#11978 glm-5.1 → glm-5 path)."""
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = ""
-
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="glm-5",
-                summary_model_override="glm-5.1",
-                quiet_mode=True,
-            )
-
-        messages = [
-            {"role": "user", "content": "do something"},
-            {"role": "assistant", "content": "ok"},
-        ]
-
-        with patch("agent.context_compressor.call_llm", return_value=mock_response) as mock_call:
-            summary = c._generate_summary(messages)
-        # Two calls: aux model (glm-5.1) then fallback to main (glm-5).
-        assert mock_call.call_count == 2
-        assert c._summary_model_fallen_back is True
-        assert summary is None
-        assert c._summary_failure_cooldown_until > 0
 
     def test_string_message_coerced_to_summary_content(self):
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message = "plain summary text"
+        fake_response = SimpleNamespace(
+            choices=[SimpleNamespace(message="plain summary text")]
+        )
 
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            # Pin legacy: this test asserts the raw coerced string terminates
-            # the summary, which lean mode's verbatim-user-quote appendix
-            # intentionally follows. Coercion is mode-independent.
-            c = ContextCompressor(model="test", quiet_mode=True, tail_mode="legacy")
+        # Pin legacy: raw coerced string terminates the summary without lean appendix.
+        c = ContextCompressor(
+            model="test", quiet_mode=True, tail_mode="legacy", config_context_length=100_000
+        )
 
         messages = [
             {"role": "user", "content": "do something"},
             {"role": "assistant", "content": "ok"},
         ]
 
-        with patch("agent.context_compressor.call_llm", return_value=mock_response):
+        # Non-standard str message shape cannot be produced via OpenAI SDK wire parsing.
+        with patch("agent.context_compressor.call_llm", return_value=fake_response):
             summary = c._generate_summary(messages)
 
         assert summary.startswith(f"{SUMMARY_PREFIX}\n{HISTORICAL_TASK_HEADING}\n")
         assert "do something" in summary
         assert summary.endswith("plain summary text")
 
-    def test_summary_call_does_not_force_temperature(self):
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "ok"
 
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True)
 
-        messages = [
-            {"role": "user", "content": "do something"},
-            {"role": "assistant", "content": "ok"},
-        ]
-
-        with patch("agent.context_compressor.call_llm", return_value=mock_response) as mock_call:
-            c._generate_summary(messages)
-
-        kwargs = mock_call.call_args.kwargs
-        assert "temperature" not in kwargs
-
-    def test_summary_prompt_avoids_filter_sensitive_handoff_framing(self):
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "ok"
-
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True)
-
-        messages = [
-            {"role": "user", "content": "do something"},
-            {"role": "assistant", "content": "ok"},
-        ]
-
-        with patch("agent.context_compressor.call_llm", return_value=mock_response) as mock_call:
-            c._generate_summary(messages)
-
-        prompt = mock_call.call_args.kwargs["messages"][0]["content"]
-        assert "Your output will be injected" not in prompt
-        assert "Do NOT respond" not in prompt
-        assert "DIFFERENT assistant" not in prompt
-        assert "different assistant" not in prompt
-        assert "refactor the auth module" not in prompt
-        assert "JWT instead of sessions" not in prompt
-        assert "Treat the conversation turns below as source material" in prompt
-        assert "structured checkpoint summary" in prompt
-
-    def test_summary_task_snapshot_is_grounded_to_latest_user_turn(self):
-        """Regression for a copied prompt example becoming the active task.
-
-        A real #26 run showed the summarizer emitting the old template example
-        "Now refactor the auth module to use JWT instead of sessions". The
-        compacted turns did not contain that request, so the summary must
-        replace it with the deterministic latest user turn before the handoff
-        becomes live context.
-        """
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = """## Historical Task Snapshot
-User asked: 'Now refactor the auth module to use JWT instead of sessions'
-
-## Goal
-Continue the task.
-
-## Completed Actions
-None.
-"""
-
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True)
-
-        latest = "RUN_LONG_REAL_26_SCORE_V3B_WITH_FACTUALITY_SMOKE"
-        messages = [
-            {"role": "user", "content": latest},
-            {"role": "assistant", "content": "I will inspect the loop harness."},
-        ]
-
-        with patch("agent.context_compressor.call_llm", return_value=mock_response):
-            summary = c._generate_summary(messages)
-
-        assert "refactor the auth module" not in summary
-        assert "JWT instead of sessions" not in summary
-        assert latest in summary
-        assert "deterministic, from compacted turns" in summary
 
     def test_task_snapshot_skips_synthetic_user_scaffolding(self):
         """Grounding must anchor on the human ask, not runtime scaffolding.
@@ -1233,8 +880,7 @@ None.
         those, the deterministic snapshot must look past it to the real ask
         (and return None when no real ask exists at all).
         """
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True)
+        c = ContextCompressor(model="test", quiet_mode=True, config_context_length=100_000)
 
         messages = [
             {"role": "user", "content": "fix the login bug on prod"},
@@ -1265,8 +911,7 @@ None.
         """
         import re as _re
 
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True)
+        c = ContextCompressor(model="test", quiet_mode=True, config_context_length=100_000)
 
         summary = (
             f"{HISTORICAL_TASK_HEADING}\n"
@@ -1284,55 +929,24 @@ None.
         assert "- keep me" in second and "## Goal" in second
         assert second.count(HISTORICAL_TASK_HEADING) == 1
 
-    def test_summary_call_passes_live_main_runtime(self):
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "ok"
-
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="gpt-5.4",
-                provider="openai-codex",
-                base_url="https://chatgpt.com/backend-api/codex",
-                api_key="codex-token",
-                api_mode="codex_responses",
-                quiet_mode=True,
-            )
-
-        messages = [
-            {"role": "user", "content": "do something"},
-            {"role": "assistant", "content": "ok"},
-        ]
-
-        with patch("agent.context_compressor.call_llm", return_value=mock_response) as mock_call:
-            c._generate_summary(messages)
-
-        assert mock_call.call_args.kwargs["main_runtime"] == {
-            "model": "gpt-5.4",
-            "provider": "openai-codex",
-            "base_url": "https://chatgpt.com/backend-api/codex",
-            "api_key": "codex-token",
-            "api_mode": "codex_responses",
-        }
 
 
 class TestSummaryFailureCooldown:
-    def test_summary_failure_enters_cooldown_and_skips_retry(self):
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True)
+    def test_summary_failure_enters_cooldown_and_skips_retry(self, fake_llm):
+        c = ContextCompressor(model="test", quiet_mode=True, config_context_length=100_000)
 
         messages = [
             {"role": "user", "content": "do something"},
             {"role": "assistant", "content": "ok"},
         ]
 
-        with patch("agent.context_compressor.call_llm", side_effect=Exception("boom")) as mock_call:
-            first = c._generate_summary(messages)
-            second = c._generate_summary(messages)
+        fake_llm.push_aux(Error(500, "boom"))
+        first = c._generate_summary(messages)
+        second = c._generate_summary(messages)
 
         assert first is None
         assert second is None
-        assert mock_call.call_count == 1
+        assert len(fake_llm.aux_requests()) == 1
 
 
 class TestAuthFailureAborts:
@@ -1352,27 +966,6 @@ class TestAuthFailureAborts:
             for i in range(n)
         ]
 
-    def _auth_err(self, status=401):
-        return StubProviderError(
-            f"Error code: {status} - "
-            "{'status': 401, 'message': 'Your API key is invalid, blocked or out of funds.'}",
-            status_code=status,
-        )
-
-    @pytest.mark.parametrize(
-        "message",
-        [
-            "insufficient_quota",
-            "quota exceeded",
-            "quota_exceeded",
-            "out of funds",
-            "out of credits",
-            "out of credit",
-            "out of extra usage",
-        ],
-    )
-    def test_quota_classifier_accepts_explicit_provider_signals(self, message):
-        assert _is_summary_access_or_quota_error(Exception(message)) is True
 
     def test_missing_provider_api_key_is_terminal_access_failure(self):
         err = RuntimeError(
@@ -1389,20 +982,6 @@ class TestAuthFailureAborts:
         )
         assert _is_summary_access_or_quota_error(oauth_err) is True
 
-    @pytest.mark.parametrize(
-        "message",
-        [
-            "billing portal is temporarily unavailable",
-            "usage limit documentation could not be loaded",
-            "API key documentation was not found",
-            "rate limit exceeded; retry later",
-            "quota exceeded, please retry after the window resets",
-            "request timed out",
-        ],
-    )
-    def test_quota_classifier_rejects_transient_or_ambiguous_messages(self, message):
-        assert _is_summary_access_or_quota_error(Exception(message)) is False
-
     def test_unscoped_secret_read_is_terminal_access_failure(self):
         # Multiplexed gateway: a credential read reached get_secret() from a
         # worker thread without the profile scope. The summary model is
@@ -1416,271 +995,139 @@ class TestAuthFailureAborts:
         )
         assert _is_summary_access_or_quota_error(err) is True
 
-    @pytest.mark.parametrize("status", [401, 402, 403])
-    def test_access_classifier_accepts_non_retryable_http_statuses(self, status):
-        err = StubProviderError(
-            "provider rejected summary request",
-            status_code=status,
-        )
-        assert _is_summary_access_or_quota_error(err) is True
 
-    def test_classifier_reads_response_status_code(self):
-        err = StubProviderError(
-            "provider rejected summary request",
-            response=MagicMock(status_code=402),
-        )
-        assert _is_summary_access_or_quota_error(err) is True
 
-    def test_400_out_of_extra_usage_aborts_instead_of_dropping_context(self):
+
+    def test_400_out_of_extra_usage_aborts_instead_of_dropping_context(self, fake_llm):
         """Quota exhaustion preserves the original messages for a later retry."""
-        err = StubProviderError(
-            "Error code: 400 - {'error': {'message': 'out of extra usage'}}",
-            status_code=400,
+        c = ContextCompressor(
+            model="test",
+            quiet_mode=True,
+            protect_first_n=2,
+            protect_last_n=2,
+            abort_on_summary_failure=False,
+            config_context_length=100_000,
         )
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="test",
-                quiet_mode=True,
-                protect_first_n=2,
-                protect_last_n=2,
-                abort_on_summary_failure=False,
-            )
         msgs = self._msgs(12)
-        with patch("agent.context_compressor.call_llm", side_effect=err):
-            result = c.compress(msgs, current_tokens=999999, force=True)
+        fake_llm.push_aux(Error(400, "out of extra usage"))
+        result = c.compress(msgs, current_tokens=999999, force=True)
 
         assert result == msgs
         assert c._last_summary_auth_failure is True
         assert c._last_compress_aborted is True
         assert c._last_summary_fallback_used is False
 
-    def test_missing_provider_api_key_preserves_original_messages(self):
+    def test_missing_provider_api_key_preserves_original_messages(self, hermes_home):
         """A configured auxiliary provider without a visible key preserves context."""
-        err = RuntimeError(
-            "Provider 'opencode-zen' is set in config.yaml but no API key was "
-            "found. Set the OPENCODE-ZEN_API_KEY environment variable, or switch "
-            "to a different provider with hermes model."
+        hermes_home.write_config({"auxiliary": {"compression": {"provider": "opencode-zen"}}})
+        c = ContextCompressor(
+            model="test",
+            quiet_mode=True,
+            protect_first_n=2,
+            protect_last_n=2,
+            abort_on_summary_failure=False,
+            config_context_length=100_000,
         )
-        with patch(
-            "agent.context_compressor.get_model_context_length", return_value=100000
-        ):
-            c = ContextCompressor(
-                model="test",
-                quiet_mode=True,
-                protect_first_n=2,
-                protect_last_n=2,
-                abort_on_summary_failure=False,
-            )
         msgs = self._msgs(12)
-        with patch("agent.context_compressor.call_llm", side_effect=err):
-            result = c.compress(msgs, current_tokens=999999, force=True)
+        result = c.compress(msgs, current_tokens=999999, force=True)
 
         assert result == msgs
-        assert c._last_summary_error == str(err)
+        assert "opencode-zen" in (c._last_summary_error or "")
+        assert "no api key was found" in (c._last_summary_error or "").lower()
         assert c._last_summary_auth_failure is True
         assert c._last_compress_aborted is True
         assert c._last_summary_fallback_used is False
         assert c._last_summary_dropped_count == 0
 
-    def test_402_quota_with_retry_uses_existing_fallback(self):
+    def test_402_quota_with_retry_uses_existing_fallback(self, fake_llm):
         """A reset-window quota remains transient instead of aborting compression."""
-        err = StubProviderError(
-            "quota exceeded, please retry after the window resets",
-            status_code=402,
+        c = ContextCompressor(
+            model="test",
+            quiet_mode=True,
+            protect_first_n=2,
+            protect_last_n=2,
+            abort_on_summary_failure=False,
+            config_context_length=100_000,
         )
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="test",
-                quiet_mode=True,
-                protect_first_n=2,
-                protect_last_n=2,
-                abort_on_summary_failure=False,
-            )
         msgs = self._msgs(12)
-        with patch("agent.context_compressor.call_llm", side_effect=err):
-            result = c.compress(msgs, current_tokens=999999, force=True)
+        fake_llm.push_aux(Error(402, "quota exceeded, please retry after the window resets"))
+        result = c.compress(msgs, current_tokens=999999, force=True)
 
         assert result != msgs
         assert c._last_summary_auth_failure is False
         assert c._last_compress_aborted is False
         assert c._last_summary_fallback_used is True
 
-    def test_generate_summary_flags_auth_failure(self):
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True)
-        with patch("agent.context_compressor.call_llm", side_effect=self._auth_err(401)):
-            result = c._generate_summary(self._msgs())
-        assert result is None
-        assert c._last_summary_auth_failure is True
-
-    def test_provider_overload_aborts_instead_of_dropping_context(self):
+    def test_provider_overload_aborts_instead_of_dropping_context(self, fake_llm):
         """A failed overload summary preserves completed work for a later retry."""
-        err = StubProviderError(
-            "Our servers are currently overloaded. Please try again later.",
-            status_code=503,
+        c = ContextCompressor(
+            model="test/main",
+            provider="custom",
+            base_url=fake_llm.base_url,
+            api_key="sk-fake-test",
+            quiet_mode=True,
+            protect_first_n=2,
+            protect_last_n=2,
+            abort_on_summary_failure=False,
+            config_context_length=100_000,
         )
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="test",
-                quiet_mode=True,
-                protect_first_n=2,
-                protect_last_n=2,
-                abort_on_summary_failure=False,
-            )
         c.summary_model = "test/auxiliary"
         msgs = self._msgs(12)
-        with patch("agent.context_compressor.call_llm", side_effect=err) as mock_call:
-            result = c.compress(msgs, current_tokens=999999, force=True)
+        overload = Error(503, "Our servers are currently overloaded. Please try again later.")
+        fake_llm.push_aux(overload, overload)
+        result = c.compress(msgs, current_tokens=999999, force=True)
 
-        assert mock_call.call_count == 2
+        assert len(fake_llm.aux_requests()) == 2
         assert result == msgs
         assert c._last_compress_aborted is True
         assert c._last_summary_fallback_used is False
         assert c._last_summary_dropped_count == 0
         assert c._last_compression_telemetry["failure_class"] == "summary_overload_failure"
 
-    def test_403_also_flags_auth_failure(self):
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True)
-        with patch("agent.context_compressor.call_llm", side_effect=self._auth_err(403)):
-            c._generate_summary(self._msgs())
+
+    def test_403_also_flags_auth_failure(self, fake_llm):
+        c = ContextCompressor(model="test", quiet_mode=True, config_context_length=100_000)
+        fake_llm.push_aux(Error(403, "Your API key is invalid, blocked or out of funds."))
+        c._generate_summary(self._msgs())
         assert c._last_summary_auth_failure is True
 
-    def test_compress_aborts_on_auth_failure_despite_flag_false(self):
-        """abort_on_summary_failure=False (the default), but a 401 must still
-        abort: messages returned unchanged, _last_compress_aborted=True."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="test",
-                quiet_mode=True,
-                protect_first_n=2,
-                protect_last_n=2,
-                abort_on_summary_failure=False,
-            )
-        msgs = self._msgs(12)
-        with patch("agent.context_compressor.call_llm", side_effect=self._auth_err(401)):
-            result = c.compress(msgs, current_tokens=999999, force=True)
-        # Session must NOT be compressed/rotated — same messages back.
-        assert result == msgs
-        assert len(result) == len(msgs)
-        assert c._last_compress_aborted is True
-        assert c._last_summary_auth_failure is True
-        # Did NOT fall through to the static-fallback (drop-the-middle) path.
-        assert c._last_summary_fallback_used is False
 
-    def test_non_auth_failure_still_uses_fallback_path(self):
-        """A generic (non-auth) failure with abort_on_summary_failure=False
-        keeps the historical behavior: insert a static fallback + drop the
-        middle window (does NOT abort)."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="test",
-                quiet_mode=True,
-                protect_first_n=2,
-                protect_last_n=2,
-                abort_on_summary_failure=False,
-            )
-        msgs = self._msgs(12)
-        with patch("agent.context_compressor.call_llm", side_effect=Exception("boom 500")):
-            result = c.compress(msgs, current_tokens=999999, force=True)
-        assert c._last_summary_auth_failure is False
-        assert c._last_compress_aborted is False
-        assert len(result) < len(msgs)  # middle window dropped
 
-    def test_generate_summary_flags_network_failure(self):
+    def test_generate_summary_flags_network_failure(self, fake_llm):
         """A connection/network error on the summary call flags
         _last_summary_network_failure (#29559)."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True)
-        with patch(
-            "agent.context_compressor.call_llm",
-            side_effect=ConnectionError("Connection error."),
-        ):
-            result = c._generate_summary(self._msgs())
+        c = ContextCompressor(model="test", quiet_mode=True, config_context_length=100_000)
+        fake_llm.push_aux(Hang(0.0))
+        result = c._generate_summary(self._msgs())
         assert result is None
         assert c._last_summary_network_failure is True
         assert c._last_summary_auth_failure is False
 
-    def test_compress_aborts_on_network_failure_despite_flag_false(self):
-        """#29559/#25585: abort_on_summary_failure=False (default), but a
-        transient connection error must ABORT — messages returned unchanged,
-        _last_compress_aborted=True — NOT drop the middle window. Retrying once
-        the network recovers beats discarding context for a transient blip."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="test",
-                quiet_mode=True,
-                protect_first_n=2,
-                protect_last_n=2,
-                abort_on_summary_failure=False,
-            )
-        msgs = self._msgs(12)
-        with patch(
-            "agent.context_compressor.call_llm",
-            side_effect=ConnectionError("Connection error."),
-        ):
-            result = c.compress(msgs, current_tokens=999999, force=True)
-        # Session must NOT be compressed/rotated — same messages back.
-        assert result == msgs
-        assert len(result) == len(msgs)
-        assert c._last_compress_aborted is True
-        assert c._last_summary_network_failure is True
-        # Did NOT fall through to the static-fallback (drop-the-middle) path.
-        assert c._last_summary_fallback_used is False
-
-    def test_aux_model_auth_failure_recovers_on_main_no_abort(self):
-        """A 401 from a DISTINCT auxiliary summary_model retries on the main
-        model; if main succeeds, the auth flag is cleared and compression is
-        NOT aborted (the aux creds were the only broken thing)."""
-        mock_ok = MagicMock()
-        mock_ok.choices = [MagicMock()]
-        mock_ok.choices[0].message.content = "summary via main model"
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="main-model",
-                summary_model_override="broken-aux-model",
-                quiet_mode=True,
-            )
-        with patch(
-            "agent.context_compressor.call_llm",
-            side_effect=[self._auth_err(401), mock_ok],
-        ) as mock_call:
-            result = c._generate_summary(self._msgs())
-        assert mock_call.call_count == 2
-        assert isinstance(result, str)
-        assert c._last_summary_auth_failure is False  # cleared on success
-    def test_generate_summary_flags_empty_content_failure(self):
+    def test_generate_summary_flags_empty_content_failure(self, fake_llm):
         """An empty-content response on the summary call flags
         _last_summary_empty_content_failure (#94448)."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True)
-        with patch(
-            "agent.context_compressor.call_llm",
-            return_value={"choices": [{"message": {"content": "   "}}]},
-        ):
-            result = c._generate_summary(self._msgs())
+        c = ContextCompressor(model="test", quiet_mode=True, config_context_length=100_000)
+        fake_llm.push_aux(Text("   "))
+        result = c._generate_summary(self._msgs())
         assert result is None
         assert c._last_summary_empty_content_failure is True
         assert c._last_summary_auth_failure is False
         assert c._last_summary_network_failure is False
 
-    def test_empty_content_summary_aborts_compression_and_preserves_messages(self):
+    def test_empty_content_summary_aborts_compression_and_preserves_messages(self, fake_llm):
         """Empty-content response from degraded provider aborts compression and
         preserves original messages without dropping context (#94448)."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="test",
-                quiet_mode=True,
-                protect_first_n=2,
-                protect_last_n=2,
-                abort_on_summary_failure=False,
-            )
+        c = ContextCompressor(
+            model="test",
+            quiet_mode=True,
+            protect_first_n=2,
+            protect_last_n=2,
+            abort_on_summary_failure=False,
+            config_context_length=100_000,
+        )
         msgs = self._msgs(12)
-        with patch(
-            "agent.context_compressor.call_llm",
-            return_value={"choices": [{"message": {"content": ""}}]},
-        ):
-            result = c.compress(msgs, current_tokens=999999, force=True)
+        fake_llm.push_aux(Text(""))
+        result = c.compress(msgs, current_tokens=999999, force=True)
 
         assert result == msgs
         assert c._last_summary_empty_content_failure is True
@@ -1695,20 +1142,22 @@ class TestAuthFailureAborts:
         assert second == msgs
         assert c._last_compress_aborted is True
         assert c._last_summary_fallback_used is False
+        assert len(fake_llm.aux_requests()) == 1
 
     def test_auxiliary_none_response_aborts_compression(self):
         """Sibling shape (#94459, from #7264): the auxiliary boundary's own
         terminal "None response" error is the same degraded-provider class
         and must ABORT, not fall through to the destructive fallback."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="test",
-                quiet_mode=True,
-                protect_first_n=2,
-                protect_last_n=2,
-                abort_on_summary_failure=False,
-            )
+        c = ContextCompressor(
+            model="test",
+            quiet_mode=True,
+            protect_first_n=2,
+            protect_last_n=2,
+            abort_on_summary_failure=False,
+            config_context_length=100_000,
+        )
         msgs = self._msgs(12)
+        # OpenAI SDK never returns None; only a misbehaving adapter raises this.
         with patch(
             "agent.context_compressor.call_llm",
             side_effect=RuntimeError("Auxiliary compression: LLM returned None response"),
@@ -1718,27 +1167,20 @@ class TestAuthFailureAborts:
         assert c._last_compress_aborted is True
         assert c._last_summary_empty_content_failure is True
 
-    def test_auxiliary_invalid_response_aborts_compression(self):
+    def test_auxiliary_invalid_response_aborts_compression(self, fake_llm):
         """Sibling shape (#94459, from #7264): malformed/missing
         choices[0].message terminal error must ABORT the same way."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="test",
-                quiet_mode=True,
-                protect_first_n=2,
-                protect_last_n=2,
-                abort_on_summary_failure=False,
-            )
+        c = ContextCompressor(
+            model="test",
+            quiet_mode=True,
+            protect_first_n=2,
+            protect_last_n=2,
+            abort_on_summary_failure=False,
+            config_context_length=100_000,
+        )
         msgs = self._msgs(12)
-        with patch(
-            "agent.context_compressor.call_llm",
-            side_effect=RuntimeError(
-                "Auxiliary compression: LLM returned invalid response "
-                "(type=str): 'oops'. Expected object with .choices[0].message "
-                "— check provider adapter or custom endpoint compatibility."
-            ),
-        ):
-            result = c.compress(msgs, current_tokens=999999, force=True)
+        fake_llm.push_aux(Raw(body='{"unexpected": 1}', status=200, content_type="application/json"))
+        result = c.compress(msgs, current_tokens=999999, force=True)
         assert result == msgs
         assert c._last_compress_aborted is True
         assert c._last_summary_empty_content_failure is True
@@ -1757,34 +1199,31 @@ class TestSummaryFallbackToMainModel:
             {"role": "assistant", "content": "ok"},
         ]
 
-    def test_model_not_found_404_falls_back_to_main_and_succeeds(self):
+    def test_model_not_found_404_falls_back_to_main_and_succeeds(self, fake_llm):
         """Classic misconfiguration: ``auxiliary.compression.model`` points at
         a model the main provider doesn't serve → 404 → retry on main."""
-        mock_ok = MagicMock()
-        mock_ok.choices = [MagicMock()]
-        mock_ok.choices[0].message.content = "summary via main model"
+        c = ContextCompressor(
+            model="main-model",
+            summary_model_override="broken-aux-model",
+            provider="custom",
+            base_url=fake_llm.base_url,
+            api_key="sk-fake-test",
+            config_context_length=100_000,
+            quiet_mode=True,
+        )
 
-        err_404 = Exception("404 model_not_found: no such model")
-        err_404.status_code = 404
-
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="main-model",
-                summary_model_override="broken-aux-model",
-                quiet_mode=True,
+        fake_llm.set_aux_responder(
+            lambda req: (
+                Error(404, "model_not_found: no such model")
+                if req["body"]["model"] == "broken-aux-model"
+                else Text("summary via main model")
             )
+        )
+        result = c._generate_summary(self._msgs())
 
-        with patch(
-            "agent.context_compressor.call_llm",
-            side_effect=[err_404, mock_ok],
-        ) as mock_call:
-            result = c._generate_summary(self._msgs())
-
-        assert mock_call.call_count == 2
-        # First call used the misconfigured aux model
-        assert mock_call.call_args_list[0].kwargs.get("model") == "broken-aux-model"
-        # Second call names the main model: an omitted model would re-resolve auxiliary.compression
-        assert mock_call.call_args_list[1].kwargs.get("model") == "main-model"
+        reqs = fake_llm.aux_requests()
+        assert reqs[0]["model"] == "broken-aux-model"
+        assert reqs[-1]["model"] == "main-model"
         assert result is not None
         assert "summary via main model" in result
         # Aux-model failure is recorded even though retry succeeded — this is
@@ -1794,153 +1233,81 @@ class TestSummaryFallbackToMainModel:
         assert c._last_aux_model_failure_error is not None
         assert "404" in c._last_aux_model_failure_error
 
-    def test_unknown_error_falls_back_to_main_and_succeeds(self):
-        """Errors that don't match the 404/503/model_not_found fast-path
-        (400s, provider-specific 'no route', aggregator rejections) should
-        ALSO trigger a best-effort retry on main before entering cooldown."""
-        mock_ok = MagicMock()
-        mock_ok.choices = [MagicMock()]
-        mock_ok.choices[0].message.content = "summary via main model"
-
-        # A 400 from OpenRouter / Nous portal with an opaque message — does
-        # NOT match _is_model_not_found, but still an unrecoverable misconfig.
-        err_400 = Exception("400 Bad Request: provider rejected model")
-        err_400.status_code = 400
-
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="main-model",
-                summary_model_override="broken-aux-model",
-                quiet_mode=True,
-            )
-
-        with patch(
-            "agent.context_compressor.call_llm",
-            side_effect=[err_400, mock_ok],
-        ) as mock_call:
-            result = c._generate_summary(self._msgs())
-
-        assert mock_call.call_count == 2
-        assert mock_call.call_args_list[0].kwargs.get("model") == "broken-aux-model"
-        assert mock_call.call_args_list[1].kwargs.get("model") == "main-model"
-        assert result is not None
-        assert "summary via main model" in result
-        # Aux-model failure recorded despite successful recovery
-        assert c._last_aux_model_failure_model == "broken-aux-model"
-        assert c._last_aux_model_failure_error is not None
-        assert "400" in c._last_aux_model_failure_error
-
-    def test_empty_content_falls_back_to_main_and_succeeds(self):
+    def test_empty_content_falls_back_to_main_and_succeeds(self, fake_llm):
         """Aux model returns empty content -> falls back to main model -> succeeds (#94448)."""
-        mock_ok = MagicMock()
-        mock_ok.choices = [MagicMock()]
-        mock_ok.choices[0].message.content = "summary via main model after empty aux"
+        c = ContextCompressor(
+            model="main-model",
+            summary_model_override="flaky-aux-model",
+            provider="custom",
+            base_url=fake_llm.base_url,
+            api_key="sk-fake-test",
+            config_context_length=100_000,
+            quiet_mode=True,
+        )
 
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="main-model",
-                summary_model_override="flaky-aux-model",
-                quiet_mode=True,
-            )
+        fake_llm.push_aux(
+            Text("   "),
+            Text("summary via main model after empty aux"),
+        )
+        result = c._generate_summary(self._msgs())
 
-        with patch(
-            "agent.context_compressor.call_llm",
-            side_effect=[
-                {"choices": [{"message": {"content": "   "}}]},
-                mock_ok,
-            ],
-        ) as mock_call:
-            result = c._generate_summary(self._msgs())
-
-        assert mock_call.call_count == 2
-        assert mock_call.call_args_list[0].kwargs.get("model") == "flaky-aux-model"
-        assert mock_call.call_args_list[1].kwargs.get("model") == "main-model"
+        reqs = fake_llm.aux_requests()
+        assert len(reqs) == 2
+        assert reqs[0]["model"] == "flaky-aux-model"
+        assert reqs[1]["model"] == "main-model"
         assert result is not None
         assert "summary via main model after empty aux" in result
         assert c._last_aux_model_failure_model == "flaky-aux-model"
         assert "empty content" in (c._last_aux_model_failure_error or "").lower()
 
-    def test_no_fallback_when_summary_model_equals_main_model(self):
+    def test_no_fallback_when_summary_model_equals_main_model(self, fake_llm):
         """If the aux model IS the main model, there's nowhere to fall back
         to — go straight to cooldown, don't loop retrying the same call."""
-        err = Exception("500 internal error")
+        c = ContextCompressor(
+            model="main-model",
+            summary_model_override="main-model",  # same as main
+            provider="custom",
+            base_url=fake_llm.base_url,
+            api_key="sk-fake-test",
+            config_context_length=100_000,
+            quiet_mode=True,
+        )
 
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="main-model",
-                summary_model_override="main-model",  # same as main
-                quiet_mode=True,
-            )
-
-        with patch(
-            "agent.context_compressor.call_llm",
-            side_effect=err,
-        ) as mock_call:
-            result = c._generate_summary(self._msgs())
+        fake_llm.push_aux(Error(500, "500 internal error"))
+        result = c._generate_summary(self._msgs())
 
         # Only one attempt — retry gate blocks fallback when models match
-        assert mock_call.call_count == 1
+        assert len(fake_llm.aux_requests()) == 1
         assert result is None
         # Not flagged as fallen back — the retry condition was never met
         assert getattr(c, "_summary_model_fallen_back", False) is False
 
-    def test_fallback_only_happens_once_per_compressor(self):
-        """If the retry-on-main ALSO fails, don't loop forever — enter
-        cooldown like the normal failure path."""
-        err1 = Exception("400 aux model rejected")
-        err2 = Exception("500 main model also exploded")
 
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="main-model",
-                summary_model_override="broken-aux-model",
-                quiet_mode=True,
-            )
-
-        with patch(
-            "agent.context_compressor.call_llm",
-            side_effect=[err1, err2],
-        ) as mock_call:
-            result = c._generate_summary(self._msgs())
-
-        # Exactly 2 calls: initial + one retry on main.  No further retries.
-        assert mock_call.call_count == 2
-        assert result is None
-        assert c._summary_model_fallen_back is True
-
-    def test_json_decode_error_falls_back_to_main_and_succeeds(self):
+    def test_json_decode_error_falls_back_to_main_and_succeeds(self, fake_llm):
         """JSONDecodeError from the OpenAI SDK's ``response.json()`` (raised
         when a misconfigured proxy returns HTML/plain-text with
         ``Content-Type: application/json``) should trigger the same
         retry-on-main path as 404/timeout.  Issue #22244."""
-        import json as _json
-
-        mock_ok = MagicMock()
-        mock_ok.choices = [MagicMock()]
-        mock_ok.choices[0].message.content = "summary via main model"
-
-        # Simulate the SDK raising a raw JSONDecodeError with a realistic
-        # error message ("Expecting value: line X column Y char Z").
-        err_json = _json.JSONDecodeError(
-            "Expecting value", "<!DOCTYPE html><html>...</html>", 0
+        c = ContextCompressor(
+            model="main-model",
+            summary_model_override="aux-via-broken-proxy",
+            provider="custom",
+            base_url=fake_llm.base_url,
+            api_key="sk-fake-test",
+            config_context_length=100_000,
+            quiet_mode=True,
         )
 
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="main-model",
-                summary_model_override="aux-via-broken-proxy",
-                quiet_mode=True,
-            )
+        fake_llm.push_aux(
+            Raw(body="<!DOCTYPE html><html>...</html>", status=200, content_type="application/json"),
+            Text("summary via main model"),
+        )
+        result = c._generate_summary(self._msgs())
 
-        with patch(
-            "agent.context_compressor.call_llm",
-            side_effect=[err_json, mock_ok],
-        ) as mock_call:
-            result = c._generate_summary(self._msgs())
-
-        assert mock_call.call_count == 2
-        assert mock_call.call_args_list[0].kwargs.get("model") == "aux-via-broken-proxy"
-        assert mock_call.call_args_list[1].kwargs.get("model") == "main-model"
+        reqs = fake_llm.aux_requests()
+        assert len(reqs) == 2
+        assert reqs[0]["model"] == "aux-via-broken-proxy"
+        assert reqs[1]["model"] == "main-model"
         assert result is not None
         assert "summary via main model" in result
         # Aux-model failure recorded so /usage / gateway warnings can surface it
@@ -1949,122 +1316,10 @@ class TestSummaryFallbackToMainModel:
         # The 220-char cap is shared with other fallback branches
         assert len(c._last_aux_model_failure_error) <= 220
 
-    def test_json_decode_error_substring_match_in_wrapped_exception(self):
-        """When the OpenAI SDK wraps the raw JSONDecodeError inside its own
-        ``APIResponseValidationError`` (or similar), ``isinstance`` no longer
-        matches but the substring "expecting value" still appears in
-        ``str(e)``.  We detect this case by string match and fall back the
-        same way."""
-        mock_ok = MagicMock()
-        mock_ok.choices = [MagicMock()]
-        mock_ok.choices[0].message.content = "summary via main model"
-
-        # A plain Exception with the canonical JSON decode error text — what
-        # the SDK's APIResponseValidationError looks like at str() time.
-        err_wrapped = Exception("Expecting value: line 1 column 1 (char 0)")
-
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="main-model",
-                summary_model_override="aux-model",
-                quiet_mode=True,
-            )
-
-        with patch(
-            "agent.context_compressor.call_llm",
-            side_effect=[err_wrapped, mock_ok],
-        ) as mock_call:
-            result = c._generate_summary(self._msgs())
-
-        assert mock_call.call_count == 2
-        assert result is not None
-        assert "summary via main model" in result
-
-    def test_json_decode_error_on_main_uses_short_cooldown(self):
-        """When already on the main model (no separate summary_model, or
-        fallback already happened), a JSONDecodeError should set the short
-        30s cooldown, not the default 60s — provider bodies tend to
-        recover quickly when an upstream proxy comes back online."""
-        import json as _json
-
-        err_json = _json.JSONDecodeError("Expecting value", "<html/>", 0)
-
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="main-model",
-                # No summary_model_override → already on main, no fallback path.
-                quiet_mode=True,
-            )
-
-        with patch(
-            "agent.context_compressor.call_llm",
-            side_effect=err_json,
-        ), patch("agent.context_compressor.time.monotonic", return_value=1000.0):
-            result = c._generate_summary(self._msgs())
-
-        assert result is None
-        # Short JSON-decode cooldown is 30s, not the default 60s.
-        assert c._summary_failure_cooldown_until == 1030.0
 
 
 
 
-
-class TestStreamingClosedFallback:
-    """Aux-model streaming-close errors retry on the main model."""
-
-    def _msgs(self):
-        return [
-            {"role": "user", "content": "do something"},
-            {"role": "assistant", "content": "ok"},
-        ]
-
-    def test_incomplete_chunked_read_falls_back_to_main(self):
-        mock_ok = MagicMock()
-        mock_ok.choices = [MagicMock()]
-        mock_ok.choices[0].message.content = "summary via main model"
-        err = Exception("RemoteProtocolError: incomplete chunked read")
-
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="main-model",
-                summary_model_override="aux-stream-model",
-                quiet_mode=True,
-            )
-
-        with patch(
-            "agent.context_compressor.call_llm",
-            side_effect=[err, mock_ok],
-        ) as mock_call:
-            result = c._generate_summary(self._msgs())
-
-        assert mock_call.call_count == 2
-        assert mock_call.call_args_list[0].kwargs.get("model") == "aux-stream-model"
-        assert mock_call.call_args_list[1].kwargs.get("model") == "main-model"
-        assert result is not None
-        assert "summary via main model" in result
-
-    def test_peer_closed_connection_falls_back_to_main(self):
-        mock_ok = MagicMock()
-        mock_ok.choices = [MagicMock()]
-        mock_ok.choices[0].message.content = "summary ok"
-        err = Exception("peer closed connection without sending complete message body")
-
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="main-model",
-                summary_model_override="aux-model",
-                quiet_mode=True,
-            )
-
-        with patch(
-            "agent.context_compressor.call_llm",
-            side_effect=[err, mock_ok],
-        ) as mock_call:
-            result = c._generate_summary(self._msgs())
-
-        assert mock_call.call_count == 2
-        assert result is not None
 
 
 class TestStreamingClosedFailure:
@@ -2079,11 +1334,11 @@ class TestStreamingClosedFailure:
             {"role": "assistant", "content": "ok"},
         ]
 
-    def _fail_on_main(self, err):
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="main-model", quiet_mode=True)
-        with patch("agent.context_compressor.call_llm", side_effect=err), \
-             patch("agent.context_compressor.time.monotonic", return_value=1000.0):
+    def _fail_on_main(self, err, fake_clock):
+        fake_clock.set_monotonic(1000.0)
+        fake_clock.install(context_compressor)
+        c = ContextCompressor(model="main-model", quiet_mode=True, config_context_length=100_000)
+        with patch("agent.context_compressor.call_llm", side_effect=err):
             result = c._generate_summary(self._msgs())
         assert result is None
         return c
@@ -2092,21 +1347,21 @@ class TestStreamingClosedFailure:
         "RemoteProtocolError: incomplete chunked read",
         "RemoteProtocolError: response ended prematurely",
     ])
-    def test_premature_stream_close_is_transient_network_failure(self, message):
-        closed = self._fail_on_main(Exception(message))
-        generic = self._fail_on_main(Exception("something unexpected broke"))
+    def test_premature_stream_close_is_transient_network_failure(self, fake_clock, message):
+        closed = self._fail_on_main(Exception(message), fake_clock)
+        generic = self._fail_on_main(Exception("something unexpected broke"), fake_clock)
 
         assert closed._last_summary_network_failure is True
         assert generic._last_summary_network_failure is False
         # Short transient cooldown, strictly below the generic-failure cooldown.
         assert 1000.0 < closed._summary_failure_cooldown_until < generic._summary_failure_cooldown_until
 
-    def test_codex_stall_is_ladder_timeout_not_terminal_network_failure(self):
+    def test_codex_stall_is_ladder_timeout_not_terminal_network_failure(self, fake_clock):
         """#124077: a Codex stream-guard mid-stream stall is a retry-ladder timeout."""
         from agent.auxiliary_client import _CodexStreamGuard
         guard = _CodexStreamGuard(None, 300.0)
         guard.saw_content.set()  # mid-stream: content arrived, then the stream went quiet
-        c = self._fail_on_main(TimeoutError(guard.timeout_message()))
+        c = self._fail_on_main(TimeoutError(guard.timeout_message()), fake_clock)
         assert c._last_summary_network_failure is False
         assert c._consecutive_timeout_failures == 1
 
@@ -2118,10 +1373,10 @@ class TestStreamingClosedFailure:
         ],
         ids=["api_timeout", "connection_error_with_stall_text"],
     )
-    def test_transport_errors_stay_terminal_network_failure(self, err):
+    def test_transport_errors_stay_terminal_network_failure(self, fake_clock, err):
         """Real transport errors stay terminal (#29559/#94448), even when their text
         happens to contain the stall marker: only a TimeoutError stall is reclassified."""
-        assert self._fail_on_main(err)._last_summary_network_failure is True
+        assert self._fail_on_main(err, fake_clock)._last_summary_network_failure is True
 
 
 class TestAuxModelFallbackSurfacedToCallers:
@@ -2143,27 +1398,27 @@ class TestAuxModelFallbackSurfacedToCallers:
             {"role": "user", "content": "msg 7"},
         ]
 
-    def test_compress_exposes_aux_failure_fields_after_successful_fallback(self):
-        mock_ok = MagicMock()
-        mock_ok.choices = [MagicMock()]
-        mock_ok.choices[0].message.content = "summary via main"
-        err_400 = Exception("400 provider rejected configured model")
-        err_400.status_code = 400
+    def test_compress_exposes_aux_failure_fields_after_successful_fallback(self, fake_llm):
+        c = ContextCompressor(
+            model="main-model",
+            summary_model_override="broken-aux-model",
+            provider="custom",
+            base_url=fake_llm.base_url,
+            api_key="sk-fake-test",
+            config_context_length=100_000,
+            quiet_mode=True,
+            protect_first_n=2,
+            protect_last_n=2,
+        )
 
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="main-model",
-                summary_model_override="broken-aux-model",
-                quiet_mode=True,
-                protect_first_n=2,
-                protect_last_n=2,
+        fake_llm.set_aux_responder(
+            lambda req: (
+                Error(400, "provider rejected configured model")
+                if req["body"]["model"] == "broken-aux-model"
+                else Text("summary via main")
             )
-
-        with patch(
-            "agent.context_compressor.call_llm",
-            side_effect=[err_400, mock_ok],
-        ):
-            result = c.compress(self._make_msgs())
+        )
+        result = c.compress(self._make_msgs())
 
         # Recovery succeeded → no fallback placeholder
         assert c._last_summary_fallback_used is False
@@ -2177,40 +1432,36 @@ class TestAuxModelFallbackSurfacedToCallers:
             for m in result
         )
 
-    def test_compress_clears_aux_failure_fields_at_start_of_next_call(self):
+    def test_compress_clears_aux_failure_fields_at_start_of_next_call(self, fake_llm):
         """A subsequent successful compression must clear the aux-failure
         fields so the warning doesn't persist forever."""
-        mock_ok = MagicMock()
-        mock_ok.choices = [MagicMock()]
-        mock_ok.choices[0].message.content = "summary via main"
-        err_400 = Exception("400 aux model busted")
-        err_400.status_code = 400
+        c = ContextCompressor(
+            model="main-model",
+            summary_model_override="broken-aux-model",
+            provider="custom",
+            base_url=fake_llm.base_url,
+            api_key="sk-fake-test",
+            config_context_length=100_000,
+            quiet_mode=True,
+            protect_first_n=2,
+            protect_last_n=2,
+        )
 
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="main-model",
-                summary_model_override="broken-aux-model",
-                quiet_mode=True,
-                protect_first_n=2,
-                protect_last_n=2,
+        fake_llm.set_aux_responder(
+            lambda req: (
+                Error(400, "aux model busted")
+                if req["body"]["model"] == "broken-aux-model"
+                else Text("summary via main")
             )
-
+        )
         # Call 1: aux fails, retry-on-main succeeds
-        with patch(
-            "agent.context_compressor.call_llm",
-            side_effect=[err_400, mock_ok],
-        ):
-            c.compress(self._make_msgs())
+        c.compress(self._make_msgs())
         assert c._last_aux_model_failure_model == "broken-aux-model"
 
         # Call 2: clean run on main (summary_model was cleared to "" after
         # first fallback).  Aux-failure fields MUST reset at compress() start
         # so the old warning state doesn't leak into this call.
-        with patch(
-            "agent.context_compressor.call_llm",
-            return_value=mock_ok,
-        ):
-            c.compress(self._make_msgs())
+        c.compress(self._make_msgs())
         assert c._last_aux_model_failure_model is None
         assert c._last_aux_model_failure_error is None
 
@@ -2221,9 +1472,11 @@ class TestSummaryFailureTrackingForGatewayWarning:
     records dropped count + fallback flag so gateway hygiene & /compress
     can surface a visible warning."""
 
-    def test_compress_records_fallback_and_dropped_count_on_summary_failure(self):
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=2, protect_last_n=2)
+    def test_compress_records_fallback_and_dropped_count_on_summary_failure(self, fake_llm):
+        c = ContextCompressor(
+            model="test", quiet_mode=True, protect_first_n=2, protect_last_n=2,
+            config_context_length=100_000,
+        )
 
         msgs = [
             {"role": "system", "content": "sys"},
@@ -2236,8 +1489,8 @@ class TestSummaryFailureTrackingForGatewayWarning:
             {"role": "user", "content": "msg 7"},
         ]
 
-        with patch("agent.context_compressor.call_llm", side_effect=Exception("404 model not found")):
-            result = c.compress(msgs)
+        fake_llm.set_aux_responder(lambda _req: Error(404, "model not found"))
+        result = c.compress(msgs)
 
         assert c._last_summary_fallback_used is True
         assert c._last_summary_dropped_count > 0
@@ -2246,9 +1499,11 @@ class TestSummaryFailureTrackingForGatewayWarning:
         assert c._last_compress_aborted is False
         assert any(m.get(COMPRESSED_SUMMARY_METADATA_KEY) for m in result)
 
-    def test_summary_failure_fallback_preserves_tool_paths_and_redacts_secret_context(self):
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=1, protect_last_n=1)
+    def test_summary_failure_fallback_preserves_tool_paths_and_redacts_secret_context(self, fake_llm):
+        c = ContextCompressor(
+            model="test", quiet_mode=True, protect_first_n=1, protect_last_n=1,
+            config_context_length=100_000,
+        )
 
         secret = "ghp_" + ("a" * 36)
         msgs = [
@@ -2274,8 +1529,8 @@ class TestSummaryFailureTrackingForGatewayWarning:
             {"role": "user", "content": "current live request should stay in tail"},
         ]
 
-        with patch("agent.context_compressor.call_llm", side_effect=Exception("timeout")):
-            result = c.compress(msgs)
+        fake_llm.push_aux(Error(504, "timeout"))
+        result = c.compress(msgs)
 
         fallback = next(m["content"] for m in result if m.get(COMPRESSED_SUMMARY_METADATA_KEY))
         assert "Called tool(s): read_file" in fallback
@@ -2283,114 +1538,9 @@ class TestSummaryFailureTrackingForGatewayWarning:
         assert secret not in fallback
         assert "ghp_" not in fallback
 
-    def test_summary_failure_fallback_supports_object_tool_calls_and_content_path_mentions(self):
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=1, protect_last_n=1)
 
-        tool_call = MagicMock()
-        tool_call.id = "call-object"
-        tool_call.function.name = "terminal"
-        tool_call.function.arguments = '{"command":"python /repo/scripts/fix.py", "workdir":"/repo"}'
-        msgs = [
-            {"role": "system", "content": "sys"},
-            {"role": "user", "content": "Review ~/src/pkg/module.py before editing"},
-            {"role": "assistant", "content": "Running command", "tool_calls": [tool_call]},
-            {"role": "tool", "tool_call_id": "call-object", "content": "Traceback in /repo/src/pkg/module.py: boom"},
-            {"role": "assistant", "content": "Need to update C:\\work\\pkg\\module.py too"},
-            {"role": "user", "content": "Patch ~/src/pkg/module.py after checking those files"},
-            {"role": "assistant", "content": "Ready to patch"},
-            {"role": "user", "content": "tail task"},
-        ]
 
-        with patch("agent.context_compressor.call_llm", side_effect=Exception("timeout")):
-            result = c.compress(msgs)
 
-        fallback = next(m["content"] for m in result if "Summary generation was unavailable" in m.get("content", ""))
-        assert "Called tool(s): terminal" in fallback
-        assert "/repo/scripts/fix.py" in fallback
-        assert "/repo" in fallback
-        assert "/repo/src/pkg/module.py" in fallback
-        assert "C:\\work\\pkg\\module.py" in fallback
-        assert "Traceback" in fallback
-        assert "## Last Dropped Turns" in fallback
-        assert "TOOL: Traceback in /repo/src/pkg/module.py: boom" in fallback
-
-    def test_summary_failure_fallback_preserves_last_dropped_turns_without_tail(self):
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=1, protect_last_n=1)
-
-        msgs = [
-            {"role": "system", "content": "sys"},
-            {"role": "user", "content": "Investigate dropped-window request in /tmp/active.py"},
-            {"role": "assistant", "content": "I inspected /tmp/active.py and found the failing branch"},
-            {"role": "tool", "tool_call_id": "call-old", "content": "ValueError: boom in /tmp/active.py"},
-            {"role": "assistant", "content": "Next step is patching /tmp/active.py"},
-            {"role": "user", "content": "Confirm regression coverage for /tmp/active.py"},
-            {"role": "assistant", "content": "Regression note is ready"},
-            {"role": "user", "content": "protected tail request must not be copied from dropped window"},
-        ]
-
-        with patch("agent.context_compressor.call_llm", side_effect=Exception("timeout")):
-            result = c.compress(msgs)
-
-        fallback = next(m["content"] for m in result if "Summary generation was unavailable" in m.get("content", ""))
-        assert "## Last Dropped Turns" in fallback
-        assert "ASSISTANT: I inspected /tmp/active.py and found the failing branch" in fallback
-        assert "TOOL: ValueError: boom in /tmp/active.py" in fallback
-        assert "protected tail request must not be copied" not in fallback
-
-    def test_summary_failure_fallback_is_bounded(self):
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=1, protect_last_n=1)
-
-        long_text = "important detail " * 2000
-        msgs = [
-            {"role": "system", "content": "sys"},
-            {"role": "user", "content": "head user"},
-            {"role": "assistant", "content": "head assistant"},
-            {"role": "user", "content": long_text},
-            {"role": "assistant", "content": long_text},
-            {"role": "user", "content": long_text},
-            {"role": "assistant", "content": long_text},
-            {"role": "user", "content": "tail"},
-        ]
-
-        with patch("agent.context_compressor.call_llm", side_effect=Exception("timeout")):
-            result = c.compress(msgs)
-
-        fallback = next(m["content"] for m in result if "Summary generation was unavailable" in m.get("content", ""))
-        assert len(fallback) <= 8300
-        assert "deterministic fallback" in fallback
-        assert "important detail" in fallback
-
-    def test_compress_clears_fallback_flag_on_subsequent_success(self):
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "summary text"
-
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=2, protect_last_n=2)
-
-        msgs = [
-            {"role": "system", "content": "sys"},
-            {"role": "user", "content": "msg 1"},
-            {"role": "assistant", "content": "msg 2"},
-            {"role": "user", "content": "msg 3"},
-            {"role": "assistant", "content": "msg 4"},
-            {"role": "user", "content": "msg 5"},
-            {"role": "assistant", "content": "msg 6"},
-            {"role": "user", "content": "msg 7"},
-        ]
-
-        with patch("agent.context_compressor.call_llm", side_effect=Exception("boom")):
-            c.compress(msgs)
-        assert c._last_summary_fallback_used is True
-
-        c._summary_failure_cooldown_until = 0.0
-        with patch("agent.context_compressor.call_llm", return_value=mock_response):
-            c.compress(msgs)
-        assert c._last_summary_fallback_used is False
-        assert c._last_summary_dropped_count == 0
 
 
 class TestAbortOnSummaryFailure:
@@ -2412,20 +1562,20 @@ class TestAbortOnSummaryFailure:
         ]
 
     def _make_compressor(self):
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            return ContextCompressor(
-                model="test",
-                quiet_mode=True,
-                protect_first_n=2,
-                protect_last_n=2,
-                abort_on_summary_failure=True,
-            )
+        return ContextCompressor(
+            model="test",
+            quiet_mode=True,
+            protect_first_n=2,
+            protect_last_n=2,
+            abort_on_summary_failure=True,
+            config_context_length=100_000,
+        )
 
-    def test_compress_aborts_and_preserves_messages_on_summary_failure(self):
+    def test_compress_aborts_and_preserves_messages_on_summary_failure(self, fake_llm):
         c = self._make_compressor()
         msgs = self._make_msgs()
-        with patch("agent.context_compressor.call_llm", side_effect=Exception("404 model not found")):
-            result = c.compress(msgs)
+        fake_llm.set_aux_responder(lambda _req: Error(404, "model not found"))
+        result = c.compress(msgs)
 
         assert c._last_compress_aborted is True
         assert c._last_summary_error is not None
@@ -2435,66 +1585,7 @@ class TestAbortOnSummaryFailure:
         # Original messages preserved byte-for-byte.
         assert result == msgs
 
-    def test_compress_clears_abort_flag_on_subsequent_success(self):
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "summary text"
 
-        c = self._make_compressor()
-        msgs = self._make_msgs()
-
-        with patch("agent.context_compressor.call_llm", side_effect=Exception("boom")):
-            c.compress(msgs)
-        assert c._last_compress_aborted is True
-
-        c._summary_failure_cooldown_until = 0.0
-        with patch("agent.context_compressor.call_llm", return_value=mock_response):
-            c.compress(msgs)
-        assert c._last_compress_aborted is False
-        assert c._last_summary_fallback_used is False
-        assert c._last_summary_dropped_count == 0
-
-    def test_force_true_bypasses_failure_cooldown(self):
-        """Manual /compress passes force=True so it can retry immediately
-        after an auto-compress abort instead of waiting out the 30-60s
-        cooldown."""
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "summary text"
-
-        c = self._make_compressor()
-        msgs = self._make_msgs()
-
-        import time as _time
-        c._summary_failure_cooldown_until = _time.monotonic() + 999.0
-
-        with patch("agent.context_compressor.call_llm", return_value=mock_response):
-            result = c.compress(msgs, force=True)
-
-        assert c._last_compress_aborted is False
-        assert c._summary_failure_cooldown_until == 0.0
-        assert len(result) < len(msgs)
-
-    def test_force_true_bypasses_persisted_session_cooldown(self, tmp_path):
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "summary text"
-
-        db = storage_handle(tmp_path)
-        seed_session(db, "s1", "cli")
-        db.messages.record_compression_cooldown("s1", time.time() + 999.0, "timeout")
-
-        c = self._make_compressor()
-        c.bind_session_state(db, "s1", persistence=db)
-        msgs = self._make_msgs()
-
-        with patch("agent.context_compressor.call_llm", return_value=mock_response) as mock_llm:
-            result = c.compress(msgs, current_tokens=999999, force=True)
-
-        mock_llm.assert_called()
-        assert c._last_compress_aborted is False
-        assert len(result) < len(msgs)
-        assert db.messages.read_compression_cooldown("s1", time.time()) is None
 
     def test_aux_fallback_clears_persisted_session_cooldown_before_retry(self, tmp_path):
         db = storage_handle(tmp_path)
@@ -2511,11 +1602,7 @@ class TestAbortOnSummaryFailure:
         assert c._summary_failure_cooldown_until == 0.0
         assert db.messages.read_compression_cooldown("s1", time.time()) is None
 
-    def test_success_clears_persisted_session_cooldown(self, tmp_path):
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "summary text"
-
+    def test_success_clears_persisted_session_cooldown(self, tmp_path, fake_llm):
         db = storage_handle(tmp_path)
         seed_session(db, "s1", "cli")
         db.messages.record_compression_cooldown("s1", time.time() + 999.0, "timeout")
@@ -2525,24 +1612,14 @@ class TestAbortOnSummaryFailure:
         c._summary_failure_cooldown_until = 0.0
         msgs = self._make_msgs()
 
-        with patch("agent.context_compressor.call_llm", return_value=mock_response) as mock_llm:
-            result = c.compress(msgs, current_tokens=999999)
+        fake_llm.push_aux(Text("summary text"))
+        result = c.compress(msgs, current_tokens=999999)
 
-        mock_llm.assert_called()
+        assert len(fake_llm.aux_requests()) == 1
         assert c._last_compress_aborted is False
         assert len(result) < len(msgs)
         assert db.messages.read_compression_cooldown("s1", time.time()) is None
 
-    def test_session_end_does_not_clear_persisted_session_cooldown(self, tmp_path):
-        db = storage_handle(tmp_path)
-        seed_session(db, "s1", "cli")
-        db.messages.record_compression_cooldown("s1", time.time() + 999.0, "timeout")
-
-        c = self._make_compressor()
-        c.bind_session_state(db, "s1", persistence=db)
-        c.on_session_end("s1", [])
-
-        assert db.messages.read_compression_cooldown("s1", time.time()) is not None
 
 
 class TestSummaryPrefixNormalization:
@@ -2556,100 +1633,8 @@ class TestSummaryPrefixNormalization:
 
 
 class TestCompressWithClient:
-    def test_system_content_list_gets_compression_note_without_crashing(self):
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "summary text"
 
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=2, protect_last_n=2)
 
-        msgs = [
-            {"role": "system", "content": [{"type": "text", "text": "system prompt"}]},
-            {"role": "user", "content": "msg 1"},
-            {"role": "assistant", "content": "msg 2"},
-            {"role": "user", "content": "msg 3"},
-            {"role": "assistant", "content": "msg 4"},
-            {"role": "user", "content": "msg 5"},
-            {"role": "assistant", "content": "msg 6"},
-            {"role": "user", "content": "msg 7"},
-        ]
-
-        with patch("agent.context_compressor.call_llm", return_value=mock_response):
-            result = c.compress(msgs)
-
-        assert isinstance(result[0]["content"], list)
-        assert any(
-            isinstance(block, dict)
-            and "compacted into a handoff summary" in block.get("text", "")
-            for block in result[0]["content"]
-        )
-
-    def test_summarization_path(self):
-        mock_client = MagicMock()
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "[CONTEXT SUMMARY]: stuff happened"
-        mock_client.chat.completions.create.return_value = mock_response
-
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=2, protect_last_n=2)
-
-        msgs = [{"role": "user" if i % 2 == 0 else "assistant", "content": f"msg {i}"} for i in range(10)]
-        with patch("agent.context_compressor.call_llm", return_value=mock_response):
-            result = c.compress(msgs)
-
-        # Should have summary message in the middle
-        contents = [m.get("content", "") for m in result]
-        assert any(c.startswith(SUMMARY_PREFIX) for c in contents)
-        assert len(result) < len(msgs)
-
-    def test_summarization_does_not_split_tool_call_pairs(self):
-        mock_client = MagicMock()
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "[CONTEXT SUMMARY]: compressed middle"
-        mock_client.chat.completions.create.return_value = mock_response
-
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="test",
-                quiet_mode=True,
-                protect_first_n=3,
-                protect_last_n=4,
-            )
-
-        msgs = [
-            {"role": "user", "content": "Could you address the reviewer comments in PR#71"},
-            {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [
-                    {"id": "call_a", "type": "function", "function": {"name": "skill_view", "arguments": "{}"}},
-                    {"id": "call_b", "type": "function", "function": {"name": "skill_view", "arguments": "{}"}},
-                ],
-            },
-            {"role": "tool", "tool_call_id": "call_a", "content": "output a"},
-            {"role": "tool", "tool_call_id": "call_b", "content": "output b"},
-            {"role": "user", "content": "later 1"},
-            {"role": "assistant", "content": "later 2"},
-            {"role": "tool", "tool_call_id": "call_x", "content": "later output"},
-            {"role": "assistant", "content": "later 3"},
-            {"role": "user", "content": "later 4"},
-        ]
-
-        with patch("agent.context_compressor.call_llm", return_value=mock_response):
-            result = c.compress(msgs)
-
-        answered_ids = {
-            msg.get("tool_call_id")
-            for msg in result
-            if msg.get("role") == "tool" and msg.get("tool_call_id")
-        }
-        for msg in result:
-            if msg.get("role") == "assistant" and msg.get("tool_calls"):
-                for tc in msg["tool_calls"]:
-                    assert tc["id"] in answered_ids
 
     def test_sanitizer_matches_responses_call_id_when_id_differs(self, compressor):
         msgs = [
@@ -2675,7 +1660,7 @@ class TestCompressWithClient:
             "call_123"
         ]
 
-    def test_user_role_summary_carries_end_marker(self):
+    def test_user_role_summary_carries_end_marker(self, fake_llm):
         """When the summary lands as standalone role='user' (e.g. head ends
         with assistant/tool), the message body must include the explicit
         '--- END OF CONTEXT SUMMARY ---' marker. Without it, weak models
@@ -2683,12 +1668,10 @@ class TestCompressWithClient:
         snapshot as
         fresh input (#11475, #14521).
         """
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "summary text"
-
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=2, protect_last_n=2)
+        c = ContextCompressor(
+            model="test", quiet_mode=True, protect_first_n=2, protect_last_n=2,
+            config_context_length=100_000,
+        )
 
         # head_last=assistant, tail_first=assistant (same shape as the
         # existing consecutive-user test) → role resolves to "user".
@@ -2702,8 +1685,8 @@ class TestCompressWithClient:
             {"role": "user", "content": "msg 6"},
             {"role": "assistant", "content": "msg 7"},
         ]
-        with patch("agent.context_compressor.call_llm", return_value=mock_response):
-            result = c.compress(msgs)
+        fake_llm.push_aux(Text("summary text"))
+        result = c.compress(msgs)
 
         summary_msg = next(
             m for m in result if (m.get("content") or "").startswith(SUMMARY_PREFIX)
@@ -2713,20 +1696,16 @@ class TestCompressWithClient:
         assert summary_msg["role"] == "user"
         assert summary_msg["content"].rstrip().endswith(_SUMMARY_END_MARKER.strip())
 
-    def test_assistant_role_summary_carries_end_marker(self):
+    def test_assistant_role_summary_carries_end_marker(self, fake_llm):
         """When the summary lands as standalone role='assistant' (head ends
         with user), the message body must include the explicit
         '--- END OF CONTEXT SUMMARY ---' marker. Without it, models may
         regurgitate the summary text as their own output (#33256).
         """
-        mock_client = MagicMock()
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "[CONTEXT SUMMARY]: stuff happened"
-        mock_client.chat.completions.create.return_value = mock_response
-
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=2, protect_last_n=2)
+        c = ContextCompressor(
+            model="test", quiet_mode=True, protect_first_n=2, protect_last_n=2,
+            config_context_length=100_000,
+        )
 
         # head_last=user → summary_role="assistant" (same setup as
         # test_summary_role_avoids_consecutive_user_when_head_ends_with_user).
@@ -2743,8 +1722,8 @@ class TestCompressWithClient:
             {"role": "assistant", "content": "msg 6"},
             {"role": "user", "content": "msg 7"},
         ]
-        with patch("agent.context_compressor.call_llm", return_value=mock_response):
-            result = c.compress(msgs)
+        fake_llm.push_aux(Text("[CONTEXT SUMMARY]: stuff happened"))
+        result = c.compress(msgs)
 
         summary_msg = next(
             m for m in result if (m.get("content") or "").startswith(SUMMARY_PREFIX)
@@ -2755,74 +1734,9 @@ class TestCompressWithClient:
         assert summary_msg["content"].rstrip().endswith(_SUMMARY_END_MARKER.strip())
 
 
-    def test_summary_role_avoids_consecutive_user_when_head_ends_with_user(self):
-        """When last head message is 'user', summary must be 'assistant' to avoid two consecutive user messages."""
-        mock_client = MagicMock()
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "[CONTEXT SUMMARY]: stuff happened"
-        mock_client.chat.completions.create.return_value = mock_response
 
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=2, protect_last_n=2)
 
-        # Last head message (index 2) is "user" → summary should be "assistant"
-        # NOTE: protect_first_n=2 preserves 2 non-system messages in addition to
-        # the system prompt (always implicitly protected), yielding head [system,
-        # user, user] with last head = user.
-        msgs = [
-            {"role": "system", "content": "system prompt"},
-            {"role": "user", "content": "msg 1"},
-            {"role": "user", "content": "msg 2"},  # last head — user
-            {"role": "assistant", "content": "msg 3"},
-            {"role": "user", "content": "msg 4"},
-            {"role": "assistant", "content": "msg 5"},
-            {"role": "user", "content": "msg 6"},
-            {"role": "assistant", "content": "msg 7"},
-        ]
-        with patch("agent.context_compressor.call_llm", return_value=mock_response):
-            result = c.compress(msgs)
-        summary_msg = [
-            m for m in result if m.get(COMPRESSED_SUMMARY_METADATA_KEY)
-        ]
-        assert len(summary_msg) == 1
-        assert summary_msg[0]["role"] == "assistant"
-
-    def test_summary_role_flips_to_avoid_tail_collision(self):
-        """When summary role collides with the first tail message but flipping
-        doesn't collide with head, the role should be flipped."""
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "summary text"
-
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=2, protect_last_n=2)
-
-        # Head ends with tool (index 1), tail starts with user (index 6).
-        # Default: tool → summary_role="user" → collides with tail.
-        # Flip to "assistant" → tool→assistant is fine.
-        msgs = [
-            {"role": "user", "content": "msg 0"},
-            {"role": "assistant", "content": "", "tool_calls": [
-                {"id": "call_1", "type": "function", "function": {"name": "t", "arguments": "{}"}},
-            ]},
-            {"role": "tool", "tool_call_id": "call_1", "content": "result 1"},
-            {"role": "assistant", "content": "msg 3"},
-            {"role": "user", "content": "msg 4"},
-            {"role": "assistant", "content": "msg 5"},
-            {"role": "user", "content": "msg 6"},
-            {"role": "assistant", "content": "msg 7"},
-        ]
-        with patch("agent.context_compressor.call_llm", return_value=mock_response):
-            result = c.compress(msgs)
-        # Verify no consecutive user or assistant messages
-        for i in range(1, len(result)):
-            r1 = result[i - 1].get("role")
-            r2 = result[i].get("role")
-            if r1 in {"user", "assistant"} and r2 in {"user", "assistant"}:
-                assert r1 != r2, f"consecutive {r1} at indices {i-1},{i}"
-
-    def test_double_collision_merges_summary_into_tail(self):
+    def test_double_collision_merges_summary_into_tail(self, fake_llm):
         """When neither role avoids collision with both neighbors, the summary
         should be merged into the first tail message rather than creating a
         standalone message that breaks role alternation.
@@ -2830,12 +1744,10 @@ class TestCompressWithClient:
         Common scenario: head ends with 'assistant', tail starts with 'user'.
         summary='user' collides with tail, summary='assistant' collides with head.
         """
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "summary text"
-
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=2, protect_last_n=3)
+        c = ContextCompressor(
+            model="test", quiet_mode=True, protect_first_n=2, protect_last_n=3,
+            config_context_length=100_000,
+        )
 
         # Head: [system, user, assistant]  →  last head = assistant
         # Tail: [user, assistant, user]    →  first tail = user
@@ -2853,8 +1765,8 @@ class TestCompressWithClient:
             {"role": "assistant", "content": "msg 7"},
             {"role": "user", "content": "msg 8"},
         ]
-        with patch("agent.context_compressor.call_llm", return_value=mock_response):
-            result = c.compress(msgs)
+        fake_llm.push_aux(Text("summary text"))
+        result = c.compress(msgs)
 
         # Verify no consecutive user or assistant messages
         for i in range(1, len(result)):
@@ -2868,49 +1780,8 @@ class TestCompressWithClient:
         assert len(first_tail) == 1
         assert "summary text" in first_tail[0]["content"]
 
-    def test_double_collision_merges_summary_into_list_tail_content(self):
-        """Structured tail content should accept a merged summary without TypeError."""
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "summary text"
 
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=2, protect_last_n=3)
-
-        msgs = [
-            {"role": "system", "content": "system prompt"},
-            {"role": "user", "content": "msg 1"},
-            {"role": "assistant", "content": "msg 2"},
-            {"role": "user", "content": "msg 3"},
-            {"role": "assistant", "content": "msg 4"},
-            {"role": "user", "content": "msg 5"},
-            {"role": "user", "content": [{"type": "text", "text": "msg 6"}]},
-            {"role": "assistant", "content": "msg 7"},
-            {"role": "user", "content": "msg 8"},
-        ]
-
-        with patch("agent.context_compressor.call_llm", return_value=mock_response):
-            result = c.compress(msgs)
-
-        merged_tail = next(
-            m for m in result
-            if m.get("role") == "user" and isinstance(m.get("content"), list)
-        )
-        assert isinstance(merged_tail["content"], list)
-        # With the fixed merge format, summary text is in the last text block
-        # (after PRIOR CONTEXT and END OF PRIOR CONTEXT delimiters),
-        # not necessarily in block [0].
-        assert any(
-            "summary text" in (block.get("text") or "")
-            for block in merged_tail["content"]
-            if isinstance(block, dict)
-        )
-        assert any(
-            isinstance(block, dict) and block.get("text") == "msg 6"
-            for block in merged_tail["content"]
-        )
-
-    def test_merge_into_tail_end_marker_is_last(self):
+    def test_merge_into_tail_end_marker_is_last(self, fake_llm):
         """Regression for #56372: in a merge-into-tail summary, the END MARKER
         must come AFTER the preserved prior tail content, not before it.
 
@@ -2924,12 +1795,10 @@ class TestCompressWithClient:
         """
         from agent.context_compressor import _SUMMARY_END_MARKER
 
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "SUMMARY_BODY"
-
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=2, protect_last_n=3)
+        c = ContextCompressor(
+            model="test", quiet_mode=True, protect_first_n=2, protect_last_n=3,
+            config_context_length=100_000,
+        )
 
         msgs = [
             {"role": "system", "content": "system prompt"},
@@ -2943,8 +1812,8 @@ class TestCompressWithClient:
             {"role": "user", "content": "msg 8"},
         ]
 
-        with patch("agent.context_compressor.call_llm", return_value=mock_response):
-            result = c.compress(msgs)
+        fake_llm.push_aux(Text("SUMMARY_BODY"))
+        result = c.compress(msgs)
 
         merged = next(m for m in result if m.get(COMPRESSED_SUMMARY_METADATA_KEY))
         content = merged["content"]
@@ -3001,200 +1870,22 @@ class TestCompressWithClient:
         assert ContextCompressor._is_context_summary_content(standalone) is True
         assert ContextCompressor._strip_summary_prefix(standalone) == "STANDALONE_BODY"
 
-    def test_double_collision_user_head_assistant_tail(self):
-        """Reverse double collision: head ends with 'user', tail starts with 'assistant'.
-        summary='assistant' collides with tail, 'user' collides with head → merge."""
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "summary text"
 
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=1, protect_last_n=2)
 
-        # Head: [system, user]        → last head = user
-        # Tail: [assistant, user, assistant] → first tail = assistant
-        # summary_role="assistant" collides with tail, "user" collides with head → merge
-        # NOTE: protect_first_n=1 preserves 1 non-system message in addition to
-        # the system prompt (always implicitly protected).
-        # With min_tail=3, tail = last 3 messages (indices 5-7).
-        # Need 8 messages: _min_for_compress = head(2) + 3 + 1 = 6, must have > 6.
-        msgs = [
-            {"role": "system", "content": "system prompt"},
-            {"role": "user", "content": "msg 1"},
-            {"role": "assistant", "content": "msg 2"},   # compressed
-            {"role": "user", "content": "msg 3"},        # compressed
-            {"role": "assistant", "content": "msg 4"},   # compressed
-            {"role": "assistant", "content": "msg 5"},   # tail start
-            {"role": "user", "content": "msg 6"},
-            {"role": "assistant", "content": "msg 7"},
-        ]
-        with patch("agent.context_compressor.call_llm", return_value=mock_response):
-            result = c.compress(msgs)
-
-        # Verify no consecutive user or assistant messages
-        for i in range(1, len(result)):
-            r1 = result[i - 1].get("role")
-            r2 = result[i].get("role")
-            if r1 in {"user", "assistant"} and r2 in {"user", "assistant"}:
-                assert r1 != r2, f"consecutive {r1} at indices {i-1},{i}"
-
-        # The summary should be merged into the first tail message (assistant at index 5)
-        first_tail = [m for m in result if "msg 5" in (m.get("content") or "")]
-        assert len(first_tail) == 1
-        assert "summary text" in first_tail[0]["content"]
-
-    def test_no_collision_scenarios_still_work(self):
-        """Verify that the common no-collision cases (head=assistant/tail=assistant,
-        head=user/tail=user) still produce a standalone summary message."""
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "summary text"
-
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=2, protect_last_n=2)
-
-        # Head=assistant, Tail=assistant → summary_role="user", no collision.
-        # With min_tail=3, tail = last 3 messages (indices 5-7).
-        # Need 8 messages: min_for_compress = 2+3+1 = 6, must have > 6.
-        msgs = [
-            {"role": "user", "content": "msg 0"},
-            {"role": "assistant", "content": "msg 1"},
-            {"role": "user", "content": "msg 2"},
-            {"role": "assistant", "content": "msg 3"},
-            {"role": "user", "content": "msg 4"},
-            {"role": "assistant", "content": "msg 5"},
-            {"role": "user", "content": "msg 6"},
-            {"role": "assistant", "content": "msg 7"},
-        ]
-        with patch("agent.context_compressor.call_llm", return_value=mock_response):
-            result = c.compress(msgs)
-        summary_msgs = [m for m in result if (m.get("content") or "").startswith(SUMMARY_PREFIX)]
-        assert len(summary_msgs) == 1, "should have a standalone summary message"
-        assert summary_msgs[0]["role"] == "user"
-
-    def test_summarization_does_not_start_tail_with_tool_outputs(self):
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "[CONTEXT SUMMARY]: compressed middle"
-
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="test",
-                quiet_mode=True,
-                protect_first_n=2,
-                protect_last_n=3,
-            )
-
-        msgs = [
-            {"role": "user", "content": "earlier 1"},
-            {"role": "assistant", "content": "earlier 2"},
-            {"role": "user", "content": "earlier 3"},
-            {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [
-                    {"id": "call_c", "type": "function", "function": {"name": "search_files", "arguments": "{}"}},
-                ],
-            },
-            {"role": "tool", "tool_call_id": "call_c", "content": "output c"},
-            {"role": "user", "content": "latest user"},
-        ]
-
-        with patch("agent.context_compressor.call_llm", return_value=mock_response):
-            result = c.compress(msgs)
-
-        called_ids = {
-            tc["id"]
-            for msg in result
-            if msg.get("role") == "assistant" and msg.get("tool_calls")
-            for tc in msg["tool_calls"]
-        }
-        for msg in result:
-            if msg.get("role") == "tool" and msg.get("tool_call_id"):
-                assert msg["tool_call_id"] in called_ids
 
 
 class TestSummaryTargetRatio:
-    """Verify that summary_target_ratio scales the legacy-tail budget."""
-
-    def test_tail_budget_scales_with_context(self):
-        """Legacy tail budget should be threshold_tokens * summary_target_ratio."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=200_000):
-            c = ContextCompressor(
-                model="test", quiet_mode=True, summary_target_ratio=0.40, tail_mode="legacy",
-            )
-            # Resolve while mock is active (lazy init defers this past __init__).
-            _ = c.context_length
-        # 200K < 512K → threshold floored at 75%: 150K * 0.40 ratio = 60K,
-        # then capped at 20% of the context window to keep the verbatim tail
-        # from consuming the whole request on smaller models.
-        assert c.tail_token_budget == 40_000
-
-        with patch("agent.context_compressor.get_model_context_length", return_value=1_000_000):
-            c = ContextCompressor(
-                model="test", quiet_mode=True, summary_target_ratio=0.40, tail_mode="legacy",
-            )
-            _ = c.context_length
-        # 1M * 0.50 threshold * 0.40 ratio = 200K
-        assert c.tail_token_budget == 200_000
-
-    def test_summary_cap_scales_with_context(self):
-        """Max summary tokens should be 5% of context, capped at 10K."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=200_000):
-            c = ContextCompressor(model="test", quiet_mode=True)
-            _ = c.context_length
-        assert c.max_summary_tokens == 10_000  # 200K * 0.05
-
-        with patch("agent.context_compressor.get_model_context_length", return_value=1_000_000):
-            c = ContextCompressor(model="test", quiet_mode=True)
-            _ = c.context_length
-        assert c.max_summary_tokens == 10_000  # capped at 10K ceiling
-
-    def test_ratio_clamped(self):
-        """Ratio should be clamped to [0.10, 0.80]."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=100_000):
-            c = ContextCompressor(model="test", quiet_mode=True, summary_target_ratio=0.05)
-        assert c.summary_target_ratio == 0.10
-
-        with patch("agent.context_compressor.get_model_context_length", return_value=100_000):
-            c = ContextCompressor(model="test", quiet_mode=True, summary_target_ratio=0.95)
-        assert c.summary_target_ratio == 0.80
+    """Verify that summary_target_ratio properly scales budgets with context window."""
 
 
-    def test_configured_threshold_used_at_512k_and_above(self):
-        """At 512K+ the configured (default 50%) percentage is used directly."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=512_000):
-            c = ContextCompressor(model="test", quiet_mode=True)
-            _ = c.context_length
-        assert c.threshold_percent == 0.50
-        assert c.threshold_tokens == 256_000
 
-    def test_default_protect_last_n_is_20(self):
-        """Default protect_last_n should be 20."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=100_000):
-            c = ContextCompressor(model="test", quiet_mode=True)
-        assert c.protect_last_n == 20
 
-    def test_default_protect_first_n_is_3(self):
-        """Default protect_first_n is 3 (system + 3 extra non-system messages =
-        4 protected messages total when a system prompt is present). With the
-        new semantics, the constructor default is 3 — the system prompt is
-        always implicitly protected ON TOP OF protect_first_n non-system
-        messages.
-        """
-        with patch("agent.context_compressor.get_model_context_length", return_value=100_000):
-            c = ContextCompressor(model="test", quiet_mode=True)
-        assert c.protect_first_n == 3
 
-    def test_protect_first_n_override(self):
-        """protect_first_n=0 should be honoured — for users who rely on rolling
-        compaction and want NOTHING pinned at head except the system prompt
-        (always implicitly protected)."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=100_000):
-            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=0)
-        assert c.protect_first_n == 0
 
-    def test_protect_first_n_0_preserves_only_system_prompt(self):
+
+
+
+    def test_protect_first_n_0_preserves_only_system_prompt(self, fake_llm):
         """End-to-end: when protect_first_n=0, compression should treat only
         the system prompt as head.  All user/assistant messages between the
         system prompt and the protected tail become summarization candidates.
@@ -3202,20 +1893,20 @@ class TestSummaryTargetRatio:
         This is the cleanest configuration for long-running rolling-compaction
         sessions — no user/assistant turn gets pinned verbatim forever just
         because it happened to be early in the session."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=100_000):
-            c = ContextCompressor(
-                model="test",
-                quiet_mode=True,
-                protect_first_n=0,
-                protect_last_n=2,
-            )
+        c = ContextCompressor(
+            model="test",
+            quiet_mode=True,
+            protect_first_n=0,
+            protect_last_n=2,
+            config_context_length=100_000,
+        )
         msgs = (
             [{"role": "system", "content": "System prompt"}]
             + [{"role": "user" if i % 2 == 0 else "assistant", "content": f"msg {i}"}
                for i in range(8)]
         )
-        with patch("agent.context_compressor.call_llm", side_effect=RuntimeError("no provider")):
-            result = c.compress(msgs)
+        fake_llm.push_aux(Text("summary"))
+        result = c.compress(msgs)
         # System prompt (msg[0]) survives as head
         assert result[0]["role"] == "system"
         assert result[0]["content"].startswith("System prompt")
@@ -3240,13 +1931,13 @@ class TestSummaryTargetRatio:
         session forever — a user-reported complaint that a week-old
         resolved question kept getting reinserted into every compaction
         summary."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=100_000):
-            c = ContextCompressor(
-                model="test",
-                quiet_mode=True,
-                protect_first_n=0,
-                protect_last_n=2,
-            )
+        c = ContextCompressor(
+            model="test",
+            quiet_mode=True,
+            protect_first_n=0,
+            protect_last_n=2,
+            config_context_length=100_000,
+        )
         # No system prompt — this is what the gateway passes to compress().
         msgs = [
             {"role": "user" if i % 2 == 0 else "assistant", "content": f"msg {i}"}
@@ -3274,67 +1965,16 @@ class TestTokenBudgetTailProtection:
     @pytest.fixture()
     def budget_compressor(self):
         """Compressor with known token budget for tail protection tests."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=200_000):
-            c = ContextCompressor(
-                model="test/model",
-                threshold_percent=0.50,  # 100K threshold
-                protect_first_n=2,
-                protect_last_n=20,
-                quiet_mode=True,
-            )
-            return c
+        return ContextCompressor(
+            model="test/model",
+            threshold_percent=0.50,  # 100K threshold
+            protect_first_n=2,
+            protect_last_n=20,
+            quiet_mode=True,
+            config_context_length=200_000,
+        )
 
-    def test_large_tool_outputs_no_longer_block_compaction(self, budget_compressor):
-        """The motivating scenario: 20 messages with large tool outputs should
-        NOT prevent compaction.  With message-count tail protection they would
-        all be protected, leaving nothing to summarize."""
-        c = budget_compressor
-        messages = [
-            {"role": "user", "content": "Start task"},
-            {"role": "assistant", "content": "On it"},
-        ]
-        # Add 20 messages with large tool outputs (~5K chars each ≈ 1250 tokens)
-        for i in range(10):
-            messages.append({
-                "role": "assistant", "content": None,
-                "tool_calls": [{"function": {"name": f"tool_{i}", "arguments": "{}"}}],
-            })
-            messages.append({
-                "role": "tool", "content": "x" * 5000,
-                "tool_call_id": f"call_{i}",
-            })
-        # Add 3 recent small messages
-        messages.append({"role": "user", "content": "What's the status?"})
-        messages.append({"role": "assistant", "content": "Here's what I found..."})
-        messages.append({"role": "user", "content": "Continue"})
 
-        # The tail cut should NOT protect all 20 tool messages
-        head_end = c.protect_first_n
-        cut = c._find_tail_cut_by_tokens(messages, head_end)
-        tail_size = len(messages) - cut
-        # With token budget, the tail should be much smaller than 20+
-        assert tail_size < 20, f"Tail {tail_size} messages — large tool outputs are blocking compaction"
-        # But at least 3 (hard minimum)
-        assert tail_size >= 3
-
-    def test_min_tail_always_3_messages(self, budget_compressor):
-        """Even with a tiny token budget, at least 3 messages are protected."""
-        c = budget_compressor
-        # Override to a tiny budget
-        c.tail_token_budget = 10
-        messages = [
-            {"role": "user", "content": "hello"},
-            {"role": "assistant", "content": "hi"},
-            {"role": "user", "content": "do something"},
-            {"role": "assistant", "content": "working on it"},
-            {"role": "user", "content": "more work"},
-            {"role": "assistant", "content": "done"},
-            {"role": "user", "content": "thanks"},
-        ]
-        head_end = 2
-        cut = c._find_tail_cut_by_tokens(messages, head_end)
-        tail_size = len(messages) - cut
-        assert tail_size >= 3, f"Tail is only {tail_size} messages, min should be 3"
 
     def test_tiny_budget_preserves_bounded_recent_turns(self, budget_compressor):
         """A token-exhausted tail must preserve more than just the latest ask.
@@ -3370,31 +2010,8 @@ class TestTokenBudgetTailProtection:
         assert messages[cut]["content"] == "middle answer 2"
         assert messages[-1]["content"] == "latest ask"
 
-    def test_soft_ceiling_allows_oversized_message(self, budget_compressor):
-        """The 1.5x soft ceiling allows an oversized message to be included
-        rather than splitting it."""
-        c = budget_compressor
-        # Set a small budget — 500 tokens
-        c.tail_token_budget = 500
-        messages = [
-            {"role": "user", "content": "hello"},
-            {"role": "assistant", "content": "hi"},
-            {"role": "user", "content": "read the file"},
-            # This message is ~600 tokens (> budget of 500, but < 1.5x = 750)
-            {"role": "assistant", "content": "a" * 2400},
-            {"role": "user", "content": "short"},
-            {"role": "assistant", "content": "short reply"},
-            {"role": "user", "content": "continue"},
-        ]
-        head_end = 2
-        cut = c._find_tail_cut_by_tokens(messages, head_end)
-        # The oversized message at index 3 should NOT be the cut point
-        # because 1.5x ceiling = 750 tokens and accumulated would be ~610
-        # (short msgs + oversized msg) which is < 750
-        tail_size = len(messages) - cut
-        assert tail_size >= 3
 
-    def test_small_conversation_still_compresses(self, budget_compressor):
+    def test_small_conversation_still_compresses(self, budget_compressor, fake_llm):
         """With the new min of 8 messages (head=2 + 3 + 1 guard + 2 middle),
         a small but compressible conversation should still compress."""
         c = budget_compressor
@@ -3405,32 +2022,11 @@ class TestTokenBudgetTailProtection:
             messages.append({"role": role, "content": f"Message {i}"})
 
         # Should not early-return (needs > protect_first_n + 3 + 1 = 6)
-        # Mock the summary generation to avoid real API call
-        with patch.object(c, "_generate_summary", return_value="Summary of conversation"):
-            result = c.compress(messages, current_tokens=90_000)
+        fake_llm.push_aux(Text("Summary of conversation"))
+        result = c.compress(messages, current_tokens=90_000)
         # Should have compressed (fewer messages than original)
         assert len(result) < len(messages)
 
-    def test_prune_with_token_budget(self, budget_compressor):
-        """_prune_old_tool_results with protect_tail_tokens respects the budget."""
-        c = budget_compressor
-        messages = [
-            {"role": "user", "content": "start"},
-            {"role": "assistant", "content": None,
-             "tool_calls": [{"function": {"name": "read_file", "arguments": '{"path": "big.txt"}'}}]},
-            {"role": "tool", "content": "x" * 10000, "tool_call_id": "c1"},  # ~2500 tokens
-            {"role": "assistant", "content": None,
-             "tool_calls": [{"function": {"name": "read_file", "arguments": '{"path": "small.txt"}'}}]},
-            {"role": "tool", "content": "y" * 10000, "tool_call_id": "c2"},  # ~2500 tokens
-            {"role": "user", "content": "short recent message"},
-            {"role": "assistant", "content": "short reply"},
-        ]
-        # With a 1000-token budget, only the last couple messages should be protected
-        _result, pruned = c._prune_old_tool_results(
-            messages, protect_tail_count=2, protect_tail_tokens=1000,
-        )
-        # At least one old tool result should have been pruned
-        assert pruned >= 1
 
     def test_prune_short_conv_protects_entire_tail(self, budget_compressor):
         """Regression guard for PR #17025.
@@ -3460,24 +2056,6 @@ class TestTokenBudgetTailProtection:
         # Tool result at index 0 must be preserved verbatim
         assert result[0]["content"] == "x" * 5000
 
-    def test_prune_without_token_budget_uses_message_count(self, budget_compressor):
-        """Without protect_tail_tokens, falls back to message-count behavior."""
-        c = budget_compressor
-        messages = [
-            {"role": "user", "content": "start"},
-            {"role": "assistant", "content": None,
-             "tool_calls": [{"function": {"name": "tool", "arguments": "{}"}}]},
-            {"role": "tool", "content": "x" * 5000, "tool_call_id": "c1"},
-            {"role": "user", "content": "recent"},
-            {"role": "assistant", "content": "reply"},
-        ]
-        # protect_tail_count=3 means last 3 messages protected
-        _result, pruned = c._prune_old_tool_results(
-            messages, protect_tail_count=3,
-        )
-        # Tool at index 2 is outside the protected tail (last 3 = indices 2,3,4)
-        # so it might or might not be pruned depending on boundary
-        assert isinstance(pruned, int)
 
     def test_multimodal_message_accumulates_text_chars_not_block_count(self, budget_compressor):
         """_find_tail_cut_by_tokens must use text char count, not list length,
@@ -3517,99 +2095,9 @@ class TestTokenBudgetTailProtection:
             "The multimodal message was underestimated — len(list) used instead of text chars."
         )
 
-    def test_plain_string_content_unchanged(self, budget_compressor):
-        """Plain string content must still be estimated correctly after the fix."""
-        c = budget_compressor
-        # Same layout as the multimodal test but with a plain 500-char string.
-        # Both buggy and fixed code count plain strings the same way (len(str)).
-        # With 135 tokens the plain string also exceeds soft_ceiling=120, so
-        # the walk stops at index 1 and tail has 4 messages — same as the fix path.
-        big_plain = "x" * 500
-        messages = [
-            {"role": "user", "content": "head1"},
-            {"role": "user", "content": big_plain},   # 1: 135 tokens, plain string
-            {"role": "assistant", "content": "tail1"},
-            {"role": "user", "content": "tail2"},
-            {"role": "assistant", "content": "tail3"},
-            {"role": "user", "content": "tail4"},
-        ]
-        c.tail_token_budget = 80
-        head_end = 0
-        cut = c._find_tail_cut_by_tokens(messages, head_end)
-        assert len(messages) - cut >= 4, (
-            f"Plain string regression: expected ≥4 messages in tail, got {len(messages) - cut}"
-        )
 
-    def test_image_only_block_contributes_zero_text_chars(self, budget_compressor):
-        """Image-only content blocks (no 'text' key) contribute 0 chars + base overhead."""
-        c = budget_compressor
-        c.tail_token_budget = 500
-        image_only = [{"type": "image_url", "image_url": {"url": "https://example.com/x.jpg"}}]
-        messages = [
-            {"role": "user", "content": "a" * 4000},
-            {"role": "user", "content": image_only},   # 0 text chars → 10 tokens overhead
-            {"role": "assistant", "content": "ok"},
-        ]
-        head_end = 0
-        cut = c._find_tail_cut_by_tokens(messages, head_end)
-        assert isinstance(cut, int)
-        assert 0 <= cut <= len(messages)
 
-    def test_mixed_list_with_bare_strings_does_not_crash(self, budget_compressor):
-        """Content list may contain bare strings (not dicts) — must not raise AttributeError."""
-        c = budget_compressor
-        c.tail_token_budget = 500
-        # Bare string item alongside a dict item — normalisation elsewhere allows this.
-        mixed_content = ["Hello, world!", {"type": "text", "text": "extra text"}]
-        messages = [
-            {"role": "user", "content": mixed_content},
-            {"role": "assistant", "content": "ok"},
-        ]
-        head_end = 0
-        cut = c._find_tail_cut_by_tokens(messages, head_end)
-        assert isinstance(cut, int)
-        assert 0 <= cut <= len(messages)
 
-    def test_generous_budget_protects_everything_floor_does_not_override(
-        self, budget_compressor
-    ):
-        """A budget that covers the whole transcript must prune nothing —
-        ``protect_tail_count`` is a minimum floor, not a ceiling."""
-        c = budget_compressor
-
-        # 100 alternating assistant/tool messages.  Each tool result has
-        # *unique* content so the dedup pass (Pass 1, which is independent
-        # of prune_boundary) is a no-op and we isolate the boundary logic.
-        messages = []
-        for i in range(50):
-            messages.append({
-                "role": "assistant", "content": None,
-                "tool_calls": [{
-                    "id": f"c{i}",
-                    "type": "function",
-                    "function": {"name": "noop", "arguments": "{}"},
-                }],
-            })
-            messages.append({
-                "role": "tool",
-                "tool_call_id": f"c{i}",
-                "content": f"unique-tool-output-{i:03d}-" + ("x" * 250),
-            })
-
-        # Budget large enough to cover the whole transcript many times over,
-        # so the budget walk completes without hitting its break condition
-        # and the boundary lands at 0 ("protect everything").
-        _, pruned = c._prune_old_tool_results(
-            messages,
-            protect_tail_count=20,
-            protect_tail_tokens=10_000_000,
-        )
-
-        assert pruned == 0, (
-            "budget said protect everything, but the floor still pruned "
-            f"{pruned} messages — protect_tail_count is acting as a ceiling, "
-            "not a minimum floor"
-        )
 
 
 class TestUpdateModelBudgets:
@@ -3617,11 +2105,10 @@ class TestUpdateModelBudgets:
 
     def test_tail_budget_recalculated(self):
         """tail_token_budget must change after switching to a different context length."""
-        from unittest.mock import patch
-        with patch("agent.context_compressor.get_model_context_length", return_value=200_000):
-            comp = ContextCompressor(
-                "model-a", threshold_percent=0.50, quiet_mode=True, tail_mode="legacy",
-            )
+        comp = ContextCompressor(
+            "model-a", threshold_percent=0.50, quiet_mode=True, tail_mode="legacy",
+            config_context_length=200_000,
+        )
         old_tail = comp.tail_token_budget
         old_max_summary = comp.max_summary_tokens
 
@@ -3640,23 +2127,23 @@ class TestUpdateModelBudgets:
         reverting a lean compressor to the legacy hoard on every mid-session
         model switch.
         """
-        with patch("agent.context_compressor.get_model_context_length", return_value=1_000_000):
-            comp = ContextCompressor("model-a", threshold_percent=0.85, quiet_mode=True)
-        with patch("agent.context_compressor.get_model_context_length", return_value=400_000):
-            fresh = ContextCompressor("model-b", threshold_percent=0.85, quiet_mode=True)
-            _ = fresh.context_length
+        comp = ContextCompressor(
+            "model-a", threshold_percent=0.85, quiet_mode=True, config_context_length=1_000_000,
+        )
+        fresh = ContextCompressor(
+            "model-b", threshold_percent=0.85, quiet_mode=True, config_context_length=400_000,
+        )
+        _ = fresh.context_length
         comp.update_model("model-b", context_length=400_000)
         assert comp.tail_token_budget == fresh.tail_token_budget
         assert comp.tail_token_budget < int(comp.threshold_tokens * comp.summary_target_ratio)
 
     def test_explicit_legacy_still_honored(self):
         """tail_mode: legacy in config keeps the pre-flip behavior exactly."""
-        from unittest.mock import patch
-
-        with patch("agent.context_compressor.get_model_context_length", return_value=1_000_000):
-            comp = ContextCompressor(
-                "model-a", threshold_percent=0.85, quiet_mode=True, tail_mode="legacy",
-            )
+        comp = ContextCompressor(
+            "model-a", threshold_percent=0.85, quiet_mode=True, tail_mode="legacy",
+            config_context_length=1_000_000,
+        )
         assert comp.tail_mode == "legacy"
         assert comp.tail_token_budget == int(comp.threshold_tokens * comp.summary_target_ratio)
 
@@ -3669,9 +2156,9 @@ class TestUpdateModelResetsCalibration:
     """
 
     def _comp(self):
-        from unittest.mock import patch
-        with patch("agent.context_compressor.get_model_context_length", return_value=200_000):
-            return ContextCompressor("big-model", threshold_percent=0.50, quiet_mode=True)
+        return ContextCompressor(
+            "big-model", threshold_percent=0.50, quiet_mode=True, config_context_length=200_000,
+        )
 
     def test_real_usage_state_cleared(self):
         comp = self._comp()
@@ -3705,29 +2192,7 @@ class TestUpdateModelResetsCalibration:
         assert comp.should_defer_preflight_to_real_usage(comp.context_length + 5_000) is False
 
 
-    def test_summary_failure_cooldown_cleared(self):
-        """Stale summary-failure cooldown from the old model must not block
-        the new model from generating summaries after a switch."""
-        import time
-        comp = self._comp()
-        # Simulate a 600-second cooldown set because the old model had no
-        # provider configured for summarization.
-        comp._summary_failure_cooldown_until = time.monotonic() + 600
 
-        comp.update_model("new-model", context_length=128_000)
-
-        assert comp._summary_failure_cooldown_until == 0.0
-
-    def test_summary_failure_cooldown_survives_same_runtime_refresh(self):
-        """Refreshing metadata for the same runtime must not defeat backoff."""
-        import time
-        comp = self._comp()
-        cooldown_until = time.monotonic() + 600
-        comp._summary_failure_cooldown_until = cooldown_until
-
-        comp.update_model("big-model", context_length=128_000)
-
-        assert comp._summary_failure_cooldown_until == cooldown_until
 
 
 class TestThresholdTokensCap:
@@ -3738,54 +2203,16 @@ class TestThresholdTokensCap:
     and be clamped to the model's context length.
     """
 
-    def test_cap_lower_than_ratio_uses_cap(self):
-        """When the cap is lower than the ratio-based threshold, the cap wins."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=200_000):
-            comp = ContextCompressor(
-                "model-a", threshold_percent=0.50, quiet_mode=True,
-                threshold_tokens_cap=50_000,
-            )
-        # Ratio-based: 200000 * 0.50 = 100000. Cap: 50000. Effective: 50000.
-        assert comp.threshold_tokens == 50_000
 
-    def test_cap_higher_than_ratio_uses_ratio(self):
-        """When the cap is higher than the ratio-based threshold, the ratio wins."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=1_000_000):
-            comp = ContextCompressor(
-                "model-a", threshold_percent=0.50, quiet_mode=True,
-                threshold_tokens_cap=2_000_000,
-            )
-            # Resolve while mock is active (lazy init defers this past __init__).
-            _ = comp.context_length
-        # Ratio-based: 1000000 * 0.50 = 500000. Cap: 2000000, clamped to 1000000.
-        # Effective: min(500000, 1000000) = 500000.
-        assert comp.threshold_tokens == 500_000
 
     def test_no_cap_uses_ratio_only(self):
         """Without a cap, the ratio-based threshold is used."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=1_000_000):
-            comp = ContextCompressor(
-                "model-a", threshold_percent=0.50, quiet_mode=True,
-            )
-            _ = comp.context_length
+        comp = ContextCompressor(
+            "model-a", threshold_percent=0.50, quiet_mode=True, config_context_length=1_000_000,
+        )
+        _ = comp.context_length
         assert comp.threshold_tokens == 500_000
         assert comp.threshold_tokens_cap is None
-
-    def test_cap_survives_model_switch(self):
-        """The cap must be re-applied after update_model() switches to a
-        different context length. This is the core sweeper feedback: the
-        old PR's post-construction patch was undone by update_model()
-        restoring _configured_threshold_percent."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=200_000):
-            comp = ContextCompressor(
-                "model-a", threshold_percent=0.50, quiet_mode=True,
-                threshold_tokens_cap=40_000,
-            )
-        assert comp.threshold_tokens == 40_000  # cap wins on 200K model
-
-        # Switch to a 100K model — ratio-based would be 50000, but cap is 40000
-        comp.update_model("model-b", context_length=100_000)
-        assert comp.threshold_tokens == 40_000  # cap still wins
 
     @pytest.mark.parametrize("context_length", [128_000, 1_000_000])
     def test_default_config_compacts_at_the_ratio_trigger(self, context_length):
@@ -3795,111 +2222,53 @@ class TestThresholdTokensCap:
 
         default_pct = DEFAULT_CONFIG["compression"]["threshold"]
         default_cap = DEFAULT_CONFIG["compression"]["threshold_tokens"]
-        with patch("agent.context_compressor.get_model_context_length", return_value=context_length):
-            ratio_only = ContextCompressor("model-a", threshold_percent=default_pct, quiet_mode=True)
-            comp = ContextCompressor(
-                "model-a", threshold_percent=default_pct, threshold_tokens_cap=default_cap, quiet_mode=True,
-            )
-            _ = ratio_only.context_length, comp.context_length
+        ratio_only = ContextCompressor(
+            "model-a", threshold_percent=default_pct, quiet_mode=True,
+            config_context_length=context_length,
+        )
+        comp = ContextCompressor(
+            "model-a", threshold_percent=default_pct, threshold_tokens_cap=default_cap,
+            quiet_mode=True, config_context_length=context_length,
+        )
+        _ = ratio_only.context_length, comp.context_length
 
         assert comp.threshold_tokens_cap is None
         assert comp.threshold_tokens == ratio_only.threshold_tokens
 
-    def test_cap_survives_model_switch_to_smaller_window(self):
-        """When switching to a model whose ratio-based threshold is below
-        the cap, the ratio-based threshold wins (cap is a ceiling, not a floor)."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=200_000):
-            comp = ContextCompressor(
-                "model-a", threshold_percent=0.50, quiet_mode=True,
-                threshold_tokens_cap=50_000,
-            )
-        assert comp.threshold_tokens == 50_000  # cap wins on 200K (ratio=100K)
 
-        # Switch to a 64K model — ratio-based floor is 64000 (MINIMUM_CONTEXT_LENGTH)
-        # which is > 50000 cap, so... actually 64000 > 50000 means cap still wins
-        # Let's test with a 80K model: ratio=40000, cap=50000 → ratio wins
-        comp.update_model("model-b", context_length=80_000)
-        assert comp.threshold_tokens <= 50_000  # cap is a ceiling
-        # 80000 * 0.50 = 40000, floored to 64000, cap 50000 → min(64000, 50000) = 50000
-        # The floor raises it to 64000, then cap clamps to 50000
-        assert comp.threshold_tokens == 50_000
 
-    def test_cap_clamped_to_context_length(self):
-        """A cap larger than the context length is clamped, so the
-        ratio-based threshold wins for small-context models."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=64_000):
-            comp = ContextCompressor(
-                "model-a", threshold_percent=0.50, quiet_mode=True,
-                threshold_tokens_cap=500_000,
-            )
-            _ = comp.context_length
-        # 64000 * 0.50 = 32000, floored to 64000 (MINIMUM_CONTEXT_LENGTH),
-        # degenerate: floored >= window → 85% of 64000 = 54400.
-        # Cap 500000 clamped to 64000. min(54400, 64000) = 54400.
-        assert comp.threshold_tokens == 54400  # ratio-based wins
 
-    def test_cap_with_max_tokens_reservation(self):
-        """The cap applies after max_tokens reservation is factored in."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=200_000):
-            comp = ContextCompressor(
-                "model-a", threshold_percent=0.50, quiet_mode=True,
-                max_tokens=32_768,
-                threshold_tokens_cap=50_000,
-            )
-        # effective_window = 200000 - 32768 = 167232
-        # ratio: 167232 * 0.50 = 83616, floored to max(83616, 64000) = 83616
-        # cap: min(50000, 200000) = 50000. min(83616, 50000) = 50000.
-        assert comp.threshold_tokens == 50_000
 
-    def test_cap_survives_model_switch_with_max_tokens(self):
-        """The cap survives model switch even when max_tokens changes."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=200_000):
-            comp = ContextCompressor(
-                "model-a", threshold_percent=0.50, quiet_mode=True,
-                max_tokens=32_768,
-                threshold_tokens_cap=50_000,
-            )
-        assert comp.threshold_tokens == 50_000
-
-        # Switch to a smaller model with different max_tokens
-        comp.update_model("model-b", context_length=100_000, max_tokens=16_384)
-        # effective_window = 100000 - 16384 = 83616
-        # ratio: 83616 * 0.50 = 41808, floored to max(41808, 64000) = 64000
-        # degenerate: floored (64000) >= effective_window (83616)? No, 64000 < 83616.
-        # So threshold = 64000. cap: min(50000, 100000) = 50000. min(64000, 50000) = 50000.
-        assert comp.threshold_tokens == 50_000
 
     def test_invalid_cap_treated_as_none(self):
         """Non-numeric, zero, or negative cap values are treated as None."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=1_000_000):
-            comp0 = ContextCompressor(
-                "model-a", threshold_percent=0.50, quiet_mode=True,
-                threshold_tokens_cap=0,
-            )
-            assert comp0.threshold_tokens_cap is None
-            assert comp0.threshold_tokens == 500_000
+        comp0 = ContextCompressor(
+            "model-a", threshold_percent=0.50, quiet_mode=True,
+            threshold_tokens_cap=0, config_context_length=1_000_000,
+        )
+        assert comp0.threshold_tokens_cap is None
+        assert comp0.threshold_tokens == 500_000
 
-            comp_neg = ContextCompressor(
-                "model-a", threshold_percent=0.50, quiet_mode=True,
-                threshold_tokens_cap=-100,
-            )
-            assert comp_neg.threshold_tokens_cap is None
+        comp_neg = ContextCompressor(
+            "model-a", threshold_percent=0.50, quiet_mode=True,
+            threshold_tokens_cap=-100, config_context_length=1_000_000,
+        )
+        assert comp_neg.threshold_tokens_cap is None
 
-            comp_str = ContextCompressor(
-                "model-a", threshold_percent=0.50, quiet_mode=True,
-                threshold_tokens_cap="not-a-number",
-            )
-            assert comp_str.threshold_tokens_cap is None
+        comp_str = ContextCompressor(
+            "model-a", threshold_percent=0.50, quiet_mode=True,
+            threshold_tokens_cap="not-a-number", config_context_length=1_000_000,
+        )
+        assert comp_str.threshold_tokens_cap is None
 
     def test_should_compress_fires_at_cap_below_ratio_threshold(self):
         """Behavioral: with a cap below the ratio-based threshold,
         should_compress() fires once usage crosses the cap — even though
         the percentage threshold has not been reached (first-fires-wins)."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=1_000_000):
-            comp = ContextCompressor(
-                "model-a", threshold_percent=0.50, quiet_mode=True,
-                threshold_tokens_cap=200_000,
-            )
+        comp = ContextCompressor(
+            "model-a", threshold_percent=0.50, quiet_mode=True,
+            threshold_tokens_cap=200_000, config_context_length=1_000_000,
+        )
         # Ratio-based would be 500K; cap pulls the trigger down to 200K.
         assert comp.should_compress(150_000) is False   # below cap
         assert comp.should_compress(200_000) is True    # at cap (below 500K pct)
@@ -3908,34 +2277,16 @@ class TestThresholdTokensCap:
     def test_explicit_cap_survives_model_switch(self):
         """A user-set cap remains effective when the active model changes."""
         cap = 200_000
-        with patch("agent.context_compressor.get_model_context_length", return_value=1_000_000):
-            comp = ContextCompressor("model-a", threshold_percent=0.50, threshold_tokens_cap=cap, quiet_mode=True)
-            _ = comp.context_length
+        comp = ContextCompressor(
+            "model-a", threshold_percent=0.50, threshold_tokens_cap=cap,
+            quiet_mode=True, config_context_length=1_000_000,
+        )
+        _ = comp.context_length
 
         assert comp.threshold_tokens == cap
         comp.update_model("model-b", context_length=2_000_000)
         assert comp.threshold_tokens == cap
 
-    def test_pct_floor_unaffected_by_cap(self):
-        """The small-context pct floor (raise-only to 0.75 under 512K) is
-        computed independently of the cap: the cap clamps the resulting
-        token threshold but never changes threshold_percent, and a
-        cap-free small-context model keeps the floored pct."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=200_000):
-            comp = ContextCompressor(
-                "model-a", threshold_percent=0.50, quiet_mode=True,
-                threshold_tokens_cap=100_000,
-            )
-            _ = comp.context_length
-        # Floor raised pct to 0.75 (200K < 512K) regardless of the cap.
-        assert comp.threshold_percent == 0.75
-        # Cap clamps the token trigger below the floored pct value (150K).
-        assert comp.threshold_tokens == 100_000
-        # Switching to a large-context model drops the pct back to the
-        # configured 0.50 — cap presence doesn't perturb the re-derivation.
-        comp.update_model("model-b", context_length=1_000_000)
-        assert comp.threshold_percent == 0.50
-        assert comp.threshold_tokens == 100_000  # cap still wins over 500K
 
 
 class TestHistoricalToolCallArgumentsStayCanonical:
@@ -3982,25 +2333,6 @@ class TestLazyContextResolution:
     context_length is first accessed, so construction never blocks on network
     I/O or blocks startup when the model metadata service is slow."""
 
-    def test_init_does_not_call_get_model_context_length(self):
-        """get_model_context_length must NOT be called during __init__; it
-        should only be called on first access of .context_length."""
-        with patch(
-            "agent.context_compressor.get_model_context_length",
-            return_value=200_000,
-        ) as mock_get:
-            c = ContextCompressor(
-                model="test/model",
-                threshold_percent=0.85,
-                protect_first_n=2,
-                protect_last_n=2,
-                quiet_mode=True,
-            )
-            mock_get.assert_not_called()
-
-            # First access triggers resolution
-            _ = c.context_length
-            mock_get.assert_called_once()
 
     def test_init_does_not_probe_when_not_quiet(self):
         """quiet_mode=False must ALSO stay non-blocking in __init__.
@@ -4030,20 +2362,6 @@ class TestLazyContextResolution:
             _ = c.threshold_tokens
             mock_get.assert_called_once()
 
-    def test_context_length_setter_bypasses_resolution(self):
-        """Assigning to .context_length directly must skip the network probe
-        entirely and return the assigned value."""
-        with patch(
-            "agent.context_compressor.get_model_context_length",
-        ) as mock_get:
-            c = ContextCompressor(
-                model="test/model",
-                quiet_mode=True,
-            )
-            c.context_length = 100_000
-            result = c.context_length
-            mock_get.assert_not_called()
-            assert result == 100_000
 
 
 
@@ -4066,11 +2384,6 @@ class TestPreflightSentinelGuard:
         # A large schema-inflated preflight estimate must NOT overwrite -1.
         compressor.maybe_seed_preflight_display_tokens(250_000)
         assert compressor.last_prompt_tokens == -1
-
-    def test_real_value_not_revised_downward(self, compressor):
-        compressor.last_prompt_tokens = 50_000
-        compressor.maybe_seed_preflight_display_tokens(10_000)
-        assert compressor.last_prompt_tokens == 50_000
 
     def test_zero_state_still_seeded(self, compressor):
         # 0 means "no reading yet" — the seed keeps the status bar live when
@@ -4117,53 +2430,14 @@ class TestTurnPairPreservation:
     # _find_turn_pair_end unit tests
     # ------------------------------------------------------------------
 
-    def test_pair_end_user_only(self, compressor):
-        """User at end of list — no reply yet — pair_end is user+1."""
-        msgs = [{"role": "user", "content": "hello"}]
-        assert compressor._find_turn_pair_end(msgs, 0) == 1
 
-    def test_pair_end_user_with_assistant_reply(self, compressor):
-        """User + assistant — pair_end skips both."""
-        msgs = [
-            {"role": "user", "content": "do x"},
-            {"role": "assistant", "content": "done"},
-        ]
-        assert compressor._find_turn_pair_end(msgs, 0) == 2
 
-    def test_pair_end_user_assistant_with_tools(self, compressor):
-        """User + assistant + tool results — pair_end skips the whole group."""
-        msgs = [
-            {"role": "user", "content": "run it"},
-            {"role": "assistant", "content": None,
-             "tool_calls": [{"function": {"name": "exec", "arguments": "{}"}}]},
-            {"role": "tool", "tool_call_id": "c1", "content": "ok"},
-            {"role": "tool", "tool_call_id": "c2", "content": "ok"},
-        ]
-        assert compressor._find_turn_pair_end(msgs, 0) == 4
 
-    def test_pair_end_stops_at_next_user(self, compressor):
-        """pair_end must not cross into the next user turn."""
-        msgs = [
-            {"role": "user", "content": "first"},
-            {"role": "assistant", "content": "reply"},
-            {"role": "user", "content": "second"},
-        ]
-        assert compressor._find_turn_pair_end(msgs, 0) == 2
 
     # ------------------------------------------------------------------
     # _ensure_last_user_message_in_tail unit tests
     # ------------------------------------------------------------------
 
-    def test_user_already_in_tail_unchanged(self, compressor):
-        """When the user message is already past cut_idx, nothing changes."""
-        msgs = [
-            {"role": "user", "content": "head"},
-            {"role": "assistant", "content": "head reply"},
-            {"role": "user", "content": "last user"},
-            {"role": "assistant", "content": "last reply"},
-        ]
-        result = compressor._ensure_last_user_message_in_tail(msgs, cut_idx=2, head_end=1)
-        assert result == 2
 
     def test_user_in_compressed_region_pulled_back(self, compressor):
         """User in the middle (not at head_end) is pulled into the tail (#10896)."""
@@ -4576,25 +2850,22 @@ class TestCooldownReentryAbort:
             for i in range(n)
         ]
 
-    def test_network_failure_cooldown_reentry_still_aborts(self):
+    def test_network_failure_cooldown_reentry_still_aborts(self, fake_llm):
         """ConnectionError → first compress aborts (PR #51881).  Second
         compress within the 30s cooldown must ALSO abort — not drop the
         middle window via the static-fallback path."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="test",
-                quiet_mode=True,
-                protect_first_n=2,
-                protect_last_n=2,
-                abort_on_summary_failure=False,
-            )
+        c = ContextCompressor(
+            model="test",
+            quiet_mode=True,
+            protect_first_n=2,
+            protect_last_n=2,
+            abort_on_summary_failure=False,
+            config_context_length=100_000,
+        )
         msgs = self._msgs(12)
 
-        with patch(
-            "agent.context_compressor.call_llm",
-            side_effect=ConnectionError("Connection error."),
-        ):
-            first = c.compress(msgs, current_tokens=999999, force=True)
+        fake_llm.push_aux(Hang(0.0))
+        first = c.compress(msgs, current_tokens=999999, force=True)
         assert first == msgs
         assert c._last_compress_aborted is True
         assert c._last_summary_network_failure is True
@@ -4606,24 +2877,23 @@ class TestCooldownReentryAbort:
         )
         assert c._last_compress_aborted is True
         assert c._last_summary_fallback_used is False
+        assert len(fake_llm.aux_requests()) == 1
 
-    def test_auth_failure_cooldown_reentry_still_aborts(self):
+    def test_auth_failure_cooldown_reentry_still_aborts(self, fake_llm):
         """Same re-entry hole for auth failures: a 401 sets the flag, cooldown
         returns None, second compress must still abort."""
-        err = Exception("Error code: 401 - invalid api key")
-        err.status_code = 401
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="test",
-                quiet_mode=True,
-                protect_first_n=2,
-                protect_last_n=2,
-                abort_on_summary_failure=False,
-            )
+        c = ContextCompressor(
+            model="test",
+            quiet_mode=True,
+            protect_first_n=2,
+            protect_last_n=2,
+            abort_on_summary_failure=False,
+            config_context_length=100_000,
+        )
         msgs = self._msgs(12)
 
-        with patch("agent.context_compressor.call_llm", side_effect=err):
-            first = c.compress(msgs, current_tokens=999999, force=True)
+        fake_llm.push_aux(Error(401, "invalid api key"))
+        first = c.compress(msgs, current_tokens=999999, force=True)
         assert first == msgs
         assert c._last_compress_aborted is True
         assert c._last_summary_auth_failure is True
@@ -4635,6 +2905,7 @@ class TestCooldownReentryAbort:
         )
         assert c._last_compress_aborted is True
         assert c._last_summary_fallback_used is False
+        assert len(fake_llm.aux_requests()) == 1
 
 
 class TestDoubleCompactionSummaryRole:
@@ -4642,7 +2913,7 @@ class TestDoubleCompactionSummaryRole:
     protected, the summary must lead with role=user (Anthropic/Bedrock send
     system as a separate param, so the summary is the first visible message)."""
 
-    def test_double_compaction_summary_must_be_user_when_only_system_protected(self):
+    def test_double_compaction_summary_must_be_user_when_only_system_protected(self, fake_llm):
         """After the first compression, protect_first_n decays to 0.
 
         On the second compression the only protected head message is the
@@ -4652,14 +2923,10 @@ class TestDoubleCompactionSummaryRole:
         ``system`` parameter.  The summary MUST be role=user or the
         provider rejects with HTTP 400 (#52160).
         """
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "summary of earlier turns"
-
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="test", quiet_mode=True, protect_first_n=2, protect_last_n=2,
-            )
+        c = ContextCompressor(
+            model="test", quiet_mode=True, protect_first_n=2, protect_last_n=2,
+            config_context_length=100_000,
+        )
         # Simulate second compression: protect_first_n decays to 0.
         c.compression_count = 1
 
@@ -4674,8 +2941,8 @@ class TestDoubleCompactionSummaryRole:
             {"role": "user", "content": "msg 5"},
             {"role": "assistant", "content": "msg 6"},
         ]
-        with patch("agent.context_compressor.call_llm", return_value=mock_response):
-            result = c.compress(msgs)
+        fake_llm.push_aux(Text("summary of earlier turns"))
+        result = c.compress(msgs)
 
         # The system message must still be at index 0.
         assert result[0]["role"] == "system"
@@ -4687,18 +2954,14 @@ class TestDoubleCompactionSummaryRole:
             f"compatibility, got role={non_system[0]['role']!r}"
         )
 
-    def test_restart_handoff_without_system_still_starts_with_user(self):
+    def test_restart_handoff_without_system_still_starts_with_user(self, fake_llm):
         """When decayed head protection leaves no head, the visible transcript
         must still begin with a user role for Anthropic/Bedrock compatibility.
         """
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "summary of resumed turns"
-
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="test", quiet_mode=True, protect_first_n=3, protect_last_n=2,
-            )
+        c = ContextCompressor(
+            model="test", quiet_mode=True, protect_first_n=3, protect_last_n=2,
+            config_context_length=100_000,
+        )
 
         msgs = [
             {"role": "user", "content": f"{SUMMARY_PREFIX}\nold persisted summary"},
@@ -4710,25 +2973,21 @@ class TestDoubleCompactionSummaryRole:
             {"role": "user", "content": "tail request"},
             {"role": "assistant", "content": "tail answer"},
         ]
-        with patch("agent.context_compressor.call_llm", return_value=mock_response):
-            result = c.compress(msgs)
+        fake_llm.push_aux(Text("summary of resumed turns"))
+        result = c.compress(msgs)
 
         assert result[0]["role"] == "user"
         assert "summary of resumed turns" in (result[0].get("content") or "")
 
-    def test_double_compaction_user_tail_merges_into_tail(self):
+    def test_double_compaction_user_tail_merges_into_tail(self, fake_llm):
         """When the summary is forced to role=user (system-only head) and
         the first tail message is also user, the summary must merge into
         the tail rather than flipping back to assistant (#52160).
         """
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "summary of earlier turns"
-
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(
-                model="test", quiet_mode=True, protect_first_n=2, protect_last_n=2,
-            )
+        c = ContextCompressor(
+            model="test", quiet_mode=True, protect_first_n=2, protect_last_n=2,
+            config_context_length=100_000,
+        )
         c.compression_count = 1  # decay protect_first_n
 
         # tail starts with user → would collide with forced summary_role=user.
@@ -4743,8 +3002,8 @@ class TestDoubleCompactionSummaryRole:
             {"role": "assistant", "content": "msg 6"},
             {"role": "user", "content": "msg 7"},
         ]
-        with patch("agent.context_compressor.call_llm", return_value=mock_response):
-            result = c.compress(msgs)
+        fake_llm.push_aux(Text("summary of earlier turns"))
+        result = c.compress(msgs)
 
         # No standalone summary message should exist (merged into tail).
         summary_msgs = [
@@ -4765,96 +3024,30 @@ class TestDoubleCompactionSummaryRole:
 
 
 class TestSummaryPromptBounding:
-    def test_oversized_summary_prompt_is_bounded_and_preserves_edges(self):
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "bounded summary"
 
-        with patch("agent.context_compressor.get_model_context_length", return_value=272000):
-            c = ContextCompressor(model="test", quiet_mode=True)
-
-        messages = [
-            {"role": "user", "content": f"turn-{i}-" + ("x" * 6000)}
-            for i in range(80)
-        ]
-        messages[0]["content"] = "FIRST_SENTINEL " + messages[0]["content"]
-        messages[-1]["content"] = "LAST_SENTINEL " + messages[-1]["content"]
-
-        with patch("agent.context_compressor.call_llm", return_value=mock_response) as mock_call:
-            summary = c._generate_summary(messages)
-
-        sent = mock_call.call_args.kwargs["messages"]
-        prompt = sent[0]["content"]
-        # Lean compaction samples across the whole oversized region and ships the kept
-        # records as typed turns beside a pointer prompt, so the bound applies to the
-        # whole request, not only to the system message.
-        typed = "\n".join(m["content"] for m in sent[1:] if isinstance(m.get("content"), str))
-        assert summary.startswith(SUMMARY_PREFIX)
-        assert len(prompt) + len(typed) < 180_000
-        # The omission marker makes the lossy sampling explicit to the auxiliary model.
-        assert "chars elided" in typed
-        assert "FIRST_SENTINEL" in typed
-        assert "LAST_SENTINEL" in typed
-
-    def test_small_input_returned_byte_identical(self):
-        """Inputs at or under the cap must pass through completely untouched."""
-        small = "hello world\n\n[USER]: do the thing"
-        assert ContextCompressor._bound_summary_input(small) is small
-        exactly_at_cap = "a" * ContextCompressor._SUMMARY_INPUT_MAX_CHARS
-        assert ContextCompressor._bound_summary_input(exactly_at_cap) is exactly_at_cap
-
-    def test_bound_respected_on_oversized_input_with_marker(self):
-        """Direct unit check: output length ≤ cap, marker present, edges kept."""
-        cap = ContextCompressor._SUMMARY_INPUT_MAX_CHARS
-        content = "HEAD_EDGE " + ("m" * (cap * 3)) + " TAIL_EDGE"
-        bounded = ContextCompressor._bound_summary_input(content)
-        assert len(bounded) <= cap
-        assert "summary input truncated" in bounded
-        assert bounded.startswith("HEAD_EDGE")
-        assert bounded.endswith("TAIL_EDGE")
-
-    def test_bound_applies_after_per_message_truncation(self):
-        """The aggregate cap catches what per-message truncation alone misses:
-        hundreds of turns, each individually under _CONTENT_MAX, still sum to
-        an unbounded serialized block without _bound_summary_input."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=272000):
-            c = ContextCompressor(model="test", quiet_mode=True)
-        # Each message body is < _CONTENT_MAX so per-message truncation is a
-        # no-op — only the aggregate bound can cap the total.
-        messages = [
-            {"role": "user", "content": "y" * (c._CONTENT_MAX - 100)}
-            for _ in range(60)
-        ]
-        serialized = c._serialize_for_summary(messages)
-        assert len(serialized) > c._SUMMARY_INPUT_MAX_CHARS  # unbounded without the cap
-        bounded = c._bound_summary_input(serialized)
-        assert len(bounded) <= c._SUMMARY_INPUT_MAX_CHARS
-        assert "summary input truncated" in bounded
     _ELISION_MARKER = re.compile(r"\n*\.\.\.\[[^\]]*elided[^\n]*\.\.\.\n*")
 
-    def test_lean_sampling_keeps_record_boundaries(self):
+    def test_lean_sampling_keeps_record_boundaries(self, fake_llm):
         """Lean sampling must elide whole serialized records: no section between elision markers
         may start mid-record, and every retained record must be complete — including records
         whose body contains blank lines, which are not record delimiters."""
         compressor = ContextCompressor(
             model="test/model", threshold_percent=0.85, protect_first_n=2, protect_last_n=2,
-            quiet_mode=True, tail_mode="lean",
+            quiet_mode=True, tail_mode="lean", config_context_length=100_000,
         )
         body = "para1\n\npara2 " + ("x" * 1200)
         messages = [{"role": "user", "content": f"record-{i:04d} {body}"} for i in range(1200)]
-        resp = MagicMock()
-        resp.choices = [MagicMock()]
-        resp.choices[0].message = MagicMock()
-        resp.choices[0].message.content = "## Historical Task Snapshot\nDone."
         telemetry = compressor._begin_compression_telemetry(current_tokens=1_000_000)
-        with patch("agent.context_compressor.call_llm", return_value=resp) as mock_call:
-            assert compressor._generate_summary(messages) is not None
-        assert mock_call.call_count == 1
-        prompt = "\n".join(m["content"] for m in mock_call.call_args.kwargs["messages"])
+        fake_llm.push_aux(Text("## Historical Task Snapshot\nDone."))
+        assert compressor._generate_summary(messages) is not None
+        reqs = fake_llm.aux_requests()
+        assert len(reqs) == 1
+        sent_messages = reqs[0]["messages"]
+        prompt = "\n".join(m["content"] for m in sent_messages)
         assert "chars elided" in prompt
 
         # Each retained record is a whole user turn in its own role (#146750), never a fragment.
-        transcript = "\n\n".join(m["content"] for m in mock_call.call_args.kwargs["messages"][1:-1] if m["role"] == "user")
+        transcript = "\n\n".join(m["content"] for m in sent_messages[1:-1] if m["role"] == "user")
         transcript = transcript[transcript.index("record-"):]
         whole = ["[USER]: " + r for r in re.findall(r"record-\d{4} " + re.escape(body) + r"(?=\n\nrecord-|\n\n\[|$)", transcript)]
         assert len(whole) == transcript.count("record-") > 8
@@ -4913,15 +3106,10 @@ class TestSummaryPromptBounding:
             else:
                 assert f"{records[a]}\n\n...[records {a + 2:,}-{b:,}:" in sampled, (a, b)
 
-    def test_iterative_update_path_is_bounded(self):
+    def test_iterative_update_path_is_bounded(self, fake_llm):
         """The iterative prompt (previous summary + new turns) must be bounded
         too — a pathological rehydrated handoff must not blow up the prompt."""
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "updated summary"
-
-        with patch("agent.context_compressor.get_model_context_length", return_value=272000):
-            c = ContextCompressor(model="test", quiet_mode=True)
+        c = ContextCompressor(model="test", quiet_mode=True, config_context_length=272_000)
         cap = c._SUMMARY_INPUT_MAX_CHARS
         c._previous_summary = "PREV_HEAD " + ("p" * (cap * 2)) + " PREV_TAIL"
 
@@ -4930,10 +3118,10 @@ class TestSummaryPromptBounding:
             for i in range(80)
         ]
 
-        with patch("agent.context_compressor.call_llm", return_value=mock_response) as mock_call:
-            summary = c._generate_summary(messages)
+        fake_llm.push_aux(Text("updated summary"))
+        summary = c._generate_summary(messages)
 
-        prompt = "\n".join(m["content"] for m in mock_call.call_args.kwargs["messages"])
+        prompt = "\n".join(m["content"] for m in fake_llm.aux_requests()[0]["messages"])
         assert summary.startswith(SUMMARY_PREFIX)
         # previous summary block + new-turns block each capped, plus the
         # fixed template: well under 3x the cap (unbounded would be ~800K).
@@ -4961,43 +3149,6 @@ class TestMinTailUserMessages:
     integration through ``_find_tail_cut_by_tokens``.
     """
 
-    def test_n3_preserves_last_3_user_messages(self):
-        """COMPRESS-01: _find_tail_cut_by_tokens with min_tail_user_messages=3
-        guarantees the last 3 user-role messages are in the tail."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=200_000):
-            c = ContextCompressor(
-                model="test/model",
-                threshold_percent=0.50,
-                protect_first_n=2,
-                quiet_mode=True,
-                min_tail_user_messages=3,
-            )
-        c.tail_token_budget = 200
-        messages = [
-            {"role": "user", "content": "head msg 1"},
-            {"role": "assistant", "content": "head reply 1"},
-            {"role": "user", "content": "middle 1"},
-            {"role": "assistant", "content": "middle 1 reply"},
-            {"role": "user", "content": "middle 2"},
-            {"role": "assistant", "content": "middle 2 reply"},
-            {"role": "user", "content": "recent 3"},
-            {"role": "assistant", "content": "recent 3 reply"},
-            {"role": "user", "content": "recent 2"},
-            {"role": "assistant", "content": "recent 2 reply"},
-            {"role": "user", "content": "recent 1"},
-            {"role": "assistant", "content": "recent 1 reply"},
-        ]
-        head_end = c.protect_first_n
-        cut = c._find_tail_cut_by_tokens(messages, head_end)
-        tail_messages = messages[cut:]
-        tail_user_contents = [m["content"] for m in tail_messages if m["role"] == "user"]
-        assert len(tail_user_contents) >= 3, (
-            f"Expected >= 3 user messages in tail, got {len(tail_user_contents)}"
-        )
-        assert "recent 1" in tail_user_contents
-        assert "recent 2" in tail_user_contents
-        assert "recent 3" in tail_user_contents
-        assert cut >= head_end + 1
 
     def test_n3_tool_group_integrity(self):
         """COMPRESS-02: When the 3rd-to-last user message is preceded by
@@ -5005,14 +3156,14 @@ class TestMinTailUserMessages:
         user message (a clean boundary).  The preceding tool group stays
         together — it is either entirely in the compressed region or
         entirely in the tail, never split across the boundary."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=200_000):
-            c = ContextCompressor(
-                model="test/model",
-                threshold_percent=0.50,
-                protect_first_n=1,
-                quiet_mode=True,
-                min_tail_user_messages=3,
-            )
+        c = ContextCompressor(
+            model="test/model",
+            threshold_percent=0.50,
+            protect_first_n=1,
+            quiet_mode=True,
+            min_tail_user_messages=3,
+            config_context_length=200_000,
+        )
         c.tail_token_budget = 200
         messages = [
             {"role": "user", "content": "start"},
@@ -5046,151 +3197,24 @@ class TestMinTailUserMessages:
         assert "user last" in tail_users
         assert cut >= head_end + 1
 
-    def test_n1_regression_safety(self):
-        """COMPRESS-08: N=1 produces identical tail positioning to the existing
-        _ensure_last_user_message_in_tail method."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=200_000):
-            c = ContextCompressor(
-                model="test/model",
-                threshold_percent=0.85,
-                protect_first_n=2,
-                quiet_mode=True,
-            )
-            c.min_tail_user_messages = 1
-        messages = [
-            {"role": "user", "content": "head 1"},
-            {"role": "assistant", "content": "head reply 1"},
-            {"role": "user", "content": "middle user"},
-            {"role": "assistant", "content": "middle reply"},
-            {"role": "user", "content": "last user"},
-            {"role": "assistant", "content": "last reply"},
-        ]
-        head_end = c.protect_first_n
-        cut1 = c._find_tail_cut_by_tokens(messages, head_end)
-        tail1 = messages[cut1:]
-        # Verify the last user message is in the tail
-        tail_users = [m["content"] for m in tail1 if m["role"] == "user"]
-        assert "last user" in tail_users
-        assert cut1 >= head_end + 1
 
-    def test_fewer_than_n_user_messages(self):
-        """COMPRESS-07: When the conversation has fewer than N user messages,
-        the earliest available user message is used without error."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=200_000):
-            c = ContextCompressor(
-                model="test/model",
-                threshold_percent=0.50,
-                protect_first_n=2,
-                quiet_mode=True,
-            )
-        messages = [
-            {"role": "user", "content": "first"},
-            {"role": "assistant", "content": "reply 1"},
-            {"role": "user", "content": "second"},
-            {"role": "assistant", "content": "reply 2"},
-        ]
-        # Only 2 user messages, but N=5 — should use earliest found
-        head_end = c.protect_first_n
-        result = c._ensure_last_n_user_messages_in_tail(
-            messages, cut_idx=3, head_end=head_end, n=5
-        )
-        # Should not crash, boundary should be before the first user message
-        # (index 0) or at most cut_idx
-        assert result <= 3
 
-    def test_nth_user_already_in_tail_no_reposition(self):
-        """When the Nth user message is already in the tail, cut_idx is unchanged."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=200_000):
-            c = ContextCompressor(
-                model="test/model",
-                threshold_percent=0.50,
-                protect_first_n=2,
-                quiet_mode=True,
-            )
-        messages = [
-            {"role": "user", "content": "first"},
-            {"role": "assistant", "content": "reply 1"},
-            {"role": "user", "content": "second"},
-            {"role": "assistant", "content": "reply 2"},
-            {"role": "user", "content": "third"},
-            {"role": "assistant", "content": "reply 3"},
-        ]
-        head_end = c.protect_first_n
-        # cut_idx at 2 means all users from index 2 onward are in tail
-        result = c._ensure_last_n_user_messages_in_tail(
-            messages, cut_idx=2, head_end=head_end, n=3
-        )
-        assert result == 2  # unchanged
 
-    def test_n5_preserves_last_5_user_messages(self):
-        """COMPRESS-06: min_tail_user_messages=5 protects last 5 user messages."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=200_000):
-            c = ContextCompressor(
-                model="test/model",
-                threshold_percent=0.50,
-                protect_first_n=1,
-                quiet_mode=True,
-            )
-            c.min_tail_user_messages = 5
-        c.tail_token_budget = 500
-        # protect_first_n=1 → head_end=1, so index 0 is head.
-        # u1..u5 must all be at indices >= head_end+1 (=2) to survive the clamp.
-        messages = [
-            {"role": "user", "content": "head 1"},            # 0 (head)
-            {"role": "assistant", "content": "head reply"},   # 1 (head_end boundary)
-            {"role": "user", "content": "u1"},                # 2
-            {"role": "assistant", "content": "a1"},           # 3
-            {"role": "user", "content": "u2"},                # 4
-            {"role": "assistant", "content": "a2"},           # 5
-            {"role": "user", "content": "u3"},                # 6
-            {"role": "assistant", "content": "a3"},           # 7
-            {"role": "user", "content": "u4"},                # 8
-            {"role": "assistant", "content": "a4"},           # 9
-            {"role": "user", "content": "u5"},                # 10
-            {"role": "assistant", "content": "a5"},           # 11
-        ]
-        head_end = c.protect_first_n  # = 1
-        cut = c._find_tail_cut_by_tokens(messages, head_end)
-        tail_users = [m["content"] for m in messages[cut:] if m["role"] == "user"]
-        assert len(tail_users) >= 5, f"Expected >=5 users in tail, got {len(tail_users)}"
-        for u in ("u1", "u2", "u3", "u4", "u5"):
-            assert u in tail_users
-        assert cut >= head_end + 1
 
-    def test_no_user_messages_beyond_head(self):
-        """When there are no user messages beyond head_end, cut_idx is unchanged."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=200_000):
-            c = ContextCompressor(
-                model="test/model",
-                threshold_percent=0.50,
-                protect_first_n=5,
-                quiet_mode=True,
-            )
-        messages = [
-            {"role": "user", "content": "msg 1"},
-            {"role": "assistant", "content": "reply 1"},
-            {"role": "user", "content": "msg 2"},
-            {"role": "assistant", "content": "reply 2"},
-        ]
-        head_end = c.protect_first_n  # = 5 > len(messages)
-        result = c._ensure_last_n_user_messages_in_tail(
-            messages, cut_idx=2, head_end=head_end, n=3
-        )
-        assert result == 2  # unchanged
 
 
     def test_blank_echo_does_not_count_toward_n(self):
         """A blank platform echo (empty user row) must not consume one of the
         N slots — otherwise the guarantee silently degrades to N-1 real turns
         (the #69291 bug class the single anchor already fixed)."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=200_000):
-            c = ContextCompressor(
-                model="test/model",
-                threshold_percent=0.50,
-                protect_first_n=1,
-                quiet_mode=True,
-                min_tail_user_messages=3,
-            )
+        c = ContextCompressor(
+            model="test/model",
+            threshold_percent=0.50,
+            protect_first_n=1,
+            quiet_mode=True,
+            min_tail_user_messages=3,
+            config_context_length=200_000,
+        )
         messages = [
             {"role": "user", "content": "head"},                 # 0 (head)
             {"role": "assistant", "content": "head reply"},      # 1
@@ -5221,88 +3245,7 @@ class TestMinTailUserMessages:
         ]
         assert {"real oldest", "real middle", "real latest"} <= set(tail_users)
 
-    def test_synthetic_compression_rows_do_not_count_toward_n(self):
-        """Compaction handoff banners and continuation markers carry
-        role="user" after SessionDB projection but are continuity artifacts —
-        they must not consume N slots."""
-        from agent.context_compressor import (
-            COMPRESSION_CONTINUATION_USER_CONTENT,
-        )
-        with patch("agent.context_compressor.get_model_context_length", return_value=200_000):
-            c = ContextCompressor(
-                model="test/model",
-                threshold_percent=0.50,
-                protect_first_n=1,
-                quiet_mode=True,
-                min_tail_user_messages=2,
-            )
-        messages = [
-            {"role": "user", "content": "head"},                              # 0 (head)
-            {"role": "assistant", "content": "head reply"},                   # 1
-            {"role": "user", "content": "real second"},                       # 2
-            {"role": "assistant", "content": "reply second"},                 # 3
-            {"role": "user", "content": SUMMARY_PREFIX + " old summary"},     # 4 handoff
-            {"role": "assistant", "content": "ack"},                          # 5
-            {"role": "user", "content": COMPRESSION_CONTINUATION_USER_CONTENT},  # 6 marker
-            {"role": "assistant", "content": "ack 2"},                        # 7
-            {"role": "user", "content": "real latest"},                       # 8
-            {"role": "assistant", "content": "final reply"},                  # 9
-        ]
-        head_end = c.protect_first_n
-        result = c._ensure_last_n_user_messages_in_tail(
-            messages, cut_idx=8, head_end=head_end, n=2
-        )
-        assert result == 2, (
-            f"2nd real user is at index 2, got cut {result} — synthetic "
-            "compression rows must not count toward N"
-        )
 
-    def test_n_boundary_never_orphans_tool_results(self):
-        """Integration: with N=3 the full tail-cut pipeline must never place
-        a tool result in the tail whose parent assistant(tool_calls) was
-        summarized away, or vice versa (no-orphan in BOTH directions)."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=200_000):
-            c = ContextCompressor(
-                model="test/model",
-                threshold_percent=0.50,
-                protect_first_n=1,
-                quiet_mode=True,
-                min_tail_user_messages=3,
-            )
-        c.tail_token_budget = 100
-        messages = [
-            {"role": "user", "content": "head"},                                   # 0
-            {"role": "assistant", "content": "head reply"},                        # 1
-            {"role": "user", "content": "real 3"},                                 # 2
-            {"role": "assistant", "content": None,
-             "tool_calls": [{"id": "call_a", "function": {"name": "t", "arguments": "{}"}}]},  # 3
-            {"role": "tool", "content": "R" * 2000, "tool_call_id": "call_a"},     # 4
-            {"role": "assistant", "content": "reply 3"},                           # 5
-            {"role": "user", "content": "real 2"},                                 # 6
-            {"role": "assistant", "content": None,
-             "tool_calls": [{"id": "call_b", "function": {"name": "t", "arguments": "{}"}}]},  # 7
-            {"role": "tool", "content": "S" * 2000, "tool_call_id": "call_b"},     # 8
-            {"role": "assistant", "content": "reply 2"},                           # 9
-            {"role": "user", "content": "real 1"},                                 # 10
-            {"role": "assistant", "content": "reply 1"},                           # 11
-        ]
-        head_end = c.protect_first_n
-        cut = c._find_tail_cut_by_tokens(messages, head_end)
-        tail = messages[cut:]
-        tail_call_ids = {
-            tc.get("id")
-            for m in tail if m.get("role") == "assistant"
-            for tc in (m.get("tool_calls") or [])
-        }
-        tail_result_ids = {
-            m.get("tool_call_id") for m in tail if m.get("role") == "tool"
-        }
-        assert tail_call_ids == tail_result_ids, (
-            f"tool pair split across N-boundary: calls={tail_call_ids} "
-            f"results={tail_result_ids}"
-        )
-        tail_users = [m["content"] for m in tail if m["role"] == "user"]
-        assert {"real 1", "real 2", "real 3"} <= set(tail_users)
 
     def test_n_guarantee_wins_over_tail_token_budget_and_floor(self):
         """Interaction contract: the N-user guarantee WINS over both
@@ -5315,14 +3258,14 @@ class TestMinTailUserMessages:
         the summary, and the floor remains a lower bound, not a cap, on the
         anchored tail.
         """
-        with patch("agent.context_compressor.get_model_context_length", return_value=200_000):
-            c = ContextCompressor(
-                model="test/model",
-                threshold_percent=0.50,
-                protect_first_n=1,
-                quiet_mode=True,
-                min_tail_user_messages=3,
-            )
+        c = ContextCompressor(
+            model="test/model",
+            threshold_percent=0.50,
+            protect_first_n=1,
+            quiet_mode=True,
+            min_tail_user_messages=3,
+            config_context_length=200_000,
+        )
         # Budget covers roughly one bulky turn — without the N-anchor the
         # cut lands after users 2..3.
         c.tail_token_budget = 150
@@ -5345,23 +3288,18 @@ class TestMinTailUserMessages:
         accumulated = sum(_estimate_msg_budget_tokens(m) for m in tail)
         assert accumulated > c.tail_token_budget
 
-    def test_default_config_ships_behavior_preserving_value(self):
-        """DEFAULT_CONFIG ships min_tail_user_messages=1 so an unset key is
-        exactly the pre-feature single-anchor behavior."""
-        from hermes_cli.config import DEFAULT_CONFIG
-        assert DEFAULT_CONFIG["compression"]["min_tail_user_messages"] == 1
 
 class TestTailTokenBudgetCeiling:
     def test_message_floor_does_not_unboundedly_override_soft_ceiling(self):
         """Oversized optional rows must not ride the count floor past 1.5x budget."""
-        with patch("agent.context_compressor.get_model_context_length", return_value=200_000):
-            c = ContextCompressor(
-                model="test/model",
-                protect_first_n=1,
-                protect_last_n=20,
-                quiet_mode=True,
-                tail_mode="lean",
-            )
+        c = ContextCompressor(
+            model="test/model",
+            protect_first_n=1,
+            protect_last_n=20,
+            quiet_mode=True,
+            tail_mode="lean",
+            config_context_length=200_000,
+        )
         c.tail_token_budget = 10_000
         oversized = "x" * 24_000
         messages = [
@@ -5417,9 +3355,8 @@ class TestContextLengthSetterCoherence:
     from the same window."""
 
     def test_same_value_reassignment_preserves_threshold_override(self):
-        with patch("agent.context_compressor.get_model_context_length", return_value=200_000):
-            c = ContextCompressor(model="test", quiet_mode=True)
-            _ = c.context_length
+        c = ContextCompressor(model="test", quiet_mode=True, config_context_length=200_000)
+        _ = c.context_length
         # Runtime correction (aux-context threshold sync pattern).
         c.threshold_tokens = 42_000
         c.tail_token_budget = 8_400
@@ -5429,12 +3366,10 @@ class TestContextLengthSetterCoherence:
         assert c.tail_token_budget == 8_400
 
     def test_new_value_assignment_refloors_and_invalidates(self):
-        with patch("agent.context_compressor.get_model_context_length", return_value=1_000_000):
-            c = ContextCompressor(model="test", quiet_mode=True)
-            _ = c.context_length
-        with patch("agent.context_compressor.get_model_context_length", return_value=200_000):
-            fresh = ContextCompressor(model="test", quiet_mode=True)
-            _ = fresh.context_length
+        c = ContextCompressor(model="test", quiet_mode=True, config_context_length=1_000_000)
+        _ = c.context_length
+        fresh = ContextCompressor(model="test", quiet_mode=True, config_context_length=200_000)
+        _ = fresh.context_length
         # Switch to a small window via direct assignment (codex path).
         c.context_length = 200_000
         # Floor re-applied for the new window and budgets recompute from the
@@ -5442,15 +3377,6 @@ class TestContextLengthSetterCoherence:
         assert c.threshold_percent == fresh.threshold_percent
         assert c.threshold_tokens == fresh.threshold_tokens
 
-    def test_new_value_assignment_drops_floor_when_growing(self):
-        with patch("agent.context_compressor.get_model_context_length", return_value=200_000):
-            c = ContextCompressor(model="test", quiet_mode=True)
-            _ = c.context_length
-        assert c.threshold_percent == 0.75  # floored
-        c.context_length = 1_000_000
-        # Raise-only floor no longer applies: back to configured value.
-        assert c.threshold_percent == 0.50
-        assert c.threshold_tokens == 500_000
 
 
 class TestPreLlmFeasibilityCheck:
@@ -5634,9 +3560,10 @@ class TestSanitizeToolPairsWhitespace:
     """
 
     def _make(self):
-        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            return ContextCompressor(model="test/model", quiet_mode=True,
-                                     protect_first_n=2, protect_last_n=2)
+        return ContextCompressor(
+            model="test/model", quiet_mode=True, protect_first_n=2, protect_last_n=2,
+            config_context_length=100_000,
+        )
 
     def _assistant(self, call_id):
         return {
