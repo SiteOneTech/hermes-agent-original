@@ -112,6 +112,10 @@ TOOLSETS = {
     "vision": _ts("Image analysis and vision tools", ["vision_analyze"]),
     "video": _ts("Video analysis and understanding tools (opt-in, not in default toolset)", ["video_analyze"]),
     "image_gen": _ts("Creative generation tools (images)", ["image_generate"]),
+    "minimax_cli": _ts(
+        "Official MiniMax Token Plan CLI tools for text, image generation, and quota checks",
+        ["minimax_cli_status", "minimax_text_chat", "minimax_image_generate"],
+    ),
     "video_gen": _ts(
         "Video generation tools. Single ``video_generate`` tool covers text-to-video "
         "(prompt only) and image-to-video (prompt + image_url), plus "

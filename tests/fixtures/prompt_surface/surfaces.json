@@ -3,9 +3,9 @@
     "prompt_tokens": {
       "context": 134,
       "stable": 1836,
-      "volatile": 1268
+      "volatile": 1355
     },
-    "tool_tokens": 10343,
+    "tool_tokens": 10705,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -15,6 +15,9 @@
       "execute_code",
       "manage_connections",
       "memory",
+      "minimax_cli_status",
+      "minimax_image_generate",
+      "minimax_text_chat",
       "patch",
       "read_file",
       "search_files",
@@ -35,9 +38,9 @@
     "prompt_tokens": {
       "context": 0,
       "stable": 1225,
-      "volatile": 1268
+      "volatile": 1355
     },
-    "tool_tokens": 10343,
+    "tool_tokens": 10705,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -47,6 +50,9 @@
       "execute_code",
       "manage_connections",
       "memory",
+      "minimax_cli_status",
+      "minimax_image_generate",
+      "minimax_text_chat",
       "patch",
       "read_file",
       "search_files",
@@ -67,9 +73,9 @@
     "prompt_tokens": {
       "context": 0,
       "stable": 1646,
-      "volatile": 1266
+      "volatile": 1354
     },
-    "tool_tokens": 10343,
+    "tool_tokens": 10705,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -79,6 +85,9 @@
       "execute_code",
       "manage_connections",
       "memory",
+      "minimax_cli_status",
+      "minimax_image_generate",
+      "minimax_text_chat",
       "patch",
       "read_file",
       "search_files",
@@ -99,9 +108,9 @@
     "prompt_tokens": {
       "context": 0,
       "stable": 2420,
-      "volatile": 1264
+      "volatile": 1351
     },
-    "tool_tokens": 10423,
+    "tool_tokens": 10785,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -111,6 +120,9 @@
       "execute_code",
       "manage_connections",
       "memory",
+      "minimax_cli_status",
+      "minimax_image_generate",
+      "minimax_text_chat",
       "patch",
       "read_file",
       "search_files",
@@ -131,9 +143,9 @@
     "prompt_tokens": {
       "context": 0,
       "stable": 1225,
-      "volatile": 1268
+      "volatile": 1355
     },
-    "tool_tokens": 10343,
+    "tool_tokens": 10705,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -143,6 +155,9 @@
       "execute_code",
       "manage_connections",
       "memory",
+      "minimax_cli_status",
+      "minimax_image_generate",
+      "minimax_text_chat",
       "patch",
       "read_file",
       "search_files",
@@ -163,9 +178,9 @@
     "prompt_tokens": {
       "context": 0,
       "stable": 1018,
-      "volatile": 1268
+      "volatile": 1355
     },
-    "tool_tokens": 10343,
+    "tool_tokens": 10705,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -175,6 +190,9 @@
       "execute_code",
       "manage_connections",
       "memory",
+      "minimax_cli_status",
+      "minimax_image_generate",
+      "minimax_text_chat",
       "patch",
       "read_file",
       "search_files",
@@ -195,9 +213,9 @@
     "prompt_tokens": {
       "context": 0,
       "stable": 1552,
-      "volatile": 1269
+      "volatile": 1398
     },
-    "tool_tokens": 10999,
+    "tool_tokens": 11361,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -207,6 +225,9 @@
       "execute_code",
       "manage_connections",
       "memory",
+      "minimax_cli_status",
+      "minimax_image_generate",
+      "minimax_text_chat",
       "patch",
       "react_to_message",
       "read_file",
@@ -228,9 +249,9 @@
     "prompt_tokens": {
       "context": 0,
       "stable": 1244,
-      "volatile": 1269
+      "volatile": 1356
     },
-    "tool_tokens": 10343,
+    "tool_tokens": 10705,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -240,6 +261,9 @@
       "execute_code",
       "manage_connections",
       "memory",
+      "minimax_cli_status",
+      "minimax_image_generate",
+      "minimax_text_chat",
       "patch",
       "read_file",
       "search_files",
@@ -260,9 +284,9 @@
     "prompt_tokens": {
       "context": 0,
       "stable": 1330,
-      "volatile": 1269
+      "volatile": 1356
     },
-    "tool_tokens": 10343,
+    "tool_tokens": 10705,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -272,6 +296,9 @@
       "execute_code",
       "manage_connections",
       "memory",
+      "minimax_cli_status",
+      "minimax_image_generate",
+      "minimax_text_chat",
       "patch",
       "read_file",
       "search_files",
