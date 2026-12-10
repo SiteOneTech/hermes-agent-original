@@ -226,6 +226,11 @@ def mount_spa(application: FastAPI):
         # none, so a tab on any other profile names that profile on every request.
         from hermes_cli.web_server_profiles import serving_profile_name as _serving_profile_name
         serving_profile_js = json.dumps(_serving_profile_name()).replace("</", "<\\/")
+        # Per-agent brand: one build serves a fork's derived agents, so the name/abbreviation are
+        # resolved per request (env > config > fork default) instead of baked into the bundle.
+        from hermes_cli.dashboard_branding import apply_brand_title, dashboard_brand
+        brand = dashboard_brand()
+        brand_js = json.dumps(brand, separators=(",", ":")).replace("</", "<\\/")
         bootstrap_script = (
             f"<script>{token_js}"
             f"window.__HERMES_DASHBOARD_EMBEDDED_CHAT__={chat_js};"
@@ -234,6 +239,7 @@ def mount_spa(application: FastAPI):
             f"window.__HERMES_INITIAL_PROFILE__={initial_profile_js};"
             f"{surface_js}"
             f"window.__HERMES_DASHBOARD_PROFILE__={serving_profile_js};"
+            f"window.__HERMES_BRAND__={brand_js};"
             f"</script>"
         )
         if prefix:
@@ -245,6 +251,11 @@ def mount_spa(application: FastAPI):
         if theme_bootstrap:
             html = html.replace("</head>", f"{theme_bootstrap}</head>", 1)
         html = html.replace("</head>", f"{bootstrap_script}</head>", 1)
+        # The <title> is the one brand string the SPA cannot own: it is read before any script
+        # runs. Dashboard only — the Webapp serves the desktop renderer, whose title ("Hermes")
+        # is not the dashboard's "<brand> - Dashboard" and must stay as built.
+        if surface != "webapp":
+            html = apply_brand_title(html, brand["name"])
         from hermes_cli.webapp_page_policy import page_headers
         return HTMLResponse(html, headers=page_headers(request, html, _NO_STORE))
 

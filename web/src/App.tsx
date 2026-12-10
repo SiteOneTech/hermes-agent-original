@@ -383,6 +383,20 @@ function buildRoutes(
   return routes;
 }
 
+/** The sidebar's stacked brand lockup: the first word, then the rest on a second line
+ * ("Zeus Agent" -> "Zeus" / "Agent"). A single-word brand stays on one line. */
+function BrandLockup({ brand }: { brand: string }) {
+  const space = brand.indexOf(" ");
+  if (space < 0) return <>{brand}</>;
+  return (
+    <>
+      {brand.slice(0, space)}
+      <br />
+      {brand.slice(space + 1)}
+    </>
+  );
+}
+
 const SIDEBAR_COLLAPSED_KEY = "hermes-sidebar-collapsed";
 
 export default function App() {
@@ -632,9 +646,7 @@ export default function App() {
                   className="font-bold text-[1.125rem] leading-[0.95] tracking-[0.0525rem] text-midground uppercase"
                   style={{ mixBlendMode: "plus-lighter" }}
                 >
-                  Zeus
-                  <br />
-                  Agent
+                  <BrandLockup brand={t.app.brand} />
                 </Typography>
               </div>
 

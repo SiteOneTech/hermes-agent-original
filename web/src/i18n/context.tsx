@@ -1,6 +1,7 @@
 import { applyDocumentLocale, LOCALE_ENDONYMS } from "@hermes/shared/i18n";
-import { createContext, useContext, useState, useCallback, useEffect, type ReactNode } from "react";
+import { createContext, useContext, useMemo, useState, useCallback, useEffect, type ReactNode } from "react";
 import type { Locale, Translations } from "./types";
+import { readRuntimeBranding, withBranding } from "./branding";
 import { en } from "./en";
 import { zh } from "./zh";
 import { zhHant } from "./zh-hant";
@@ -77,6 +78,9 @@ const I18nContext = createContext<I18nContextValue>({
 
 export function I18nProvider({ children }: { children: ReactNode }) {
   const [locale, setLocaleState] = useState<Locale>(getInitialLocale);
+  // The brand is injected into index.html once per page load, so read it once per mount.
+  const [branding] = useState(readRuntimeBranding);
+  const t = useMemo(() => withBranding(TRANSLATIONS[locale], branding), [locale, branding]);
 
   const setLocale = useCallback((l: Locale) => {
     setLocaleState(l);
@@ -94,7 +98,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   const value: I18nContextValue = {
     locale,
     setLocale,
-    t: TRANSLATIONS[locale],
+    t,
   };
 
   return (

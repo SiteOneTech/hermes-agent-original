@@ -992,6 +992,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "dashboard": {
         # Visual theme: "default" | "midnight" | "ember" | "mono" | "cyberpunk" | "rose"
         "theme": "default",
+        # Dashboard brand name and its <=3-char abbreviation; empty = this fork's default brand.
+        # Env HERMES_BRAND / HERMES_BRAND_SHORT win (hermes_cli/dashboard_branding.py).
+        "brand": "",
+        "brand_short": "",
         # Process-isolation rollout controls. Read via the raw config loader, so tui_gateway.server
         # also owns explicit defaults.
         "turn_isolation": False,
