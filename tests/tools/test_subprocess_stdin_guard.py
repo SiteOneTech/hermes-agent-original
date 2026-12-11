@@ -53,6 +53,7 @@ def test_inline_noqa_marker_exempts_a_call():
     assert exempt == [], "inline marker should exempt the call"
 
 
+
 def test_splatted_kwargs_helper_counts_only_when_it_sets_stdin():
     """``**_KW`` / ``**_kw()`` splats are safe only when the same-file definition sets stdin=."""
     guard = _load_guard()

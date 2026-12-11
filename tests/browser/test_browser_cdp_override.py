@@ -27,6 +27,7 @@ class TestResolveCdpOverride:
     def test_keeps_full_devtools_websocket_url(self):
         assert resolve_cdp_override(WS_URL) == WS_URL
 
+
     def test_redacts_secret_query_params_in_success_log(self):
         raw = "https://cdp.example/json/version?access_token=super-secret-token-123456"
         resolved_ws = "wss://cdp.example/devtools/browser/abc?token=super-secret-token-123456"
@@ -125,6 +126,8 @@ class TestGetCdpOverride:
 
         assert resolved == WS_URL
         mock_get.assert_called_once_with(VERSION_URL, timeout=10)
+
+
 class TestCreateCdpSession:
     """Creating a session on a CDP override must not log the endpoint's credentials.
 

@@ -543,6 +543,8 @@ async def test_same_key_reattaches_same_session():
     assert s1 is s2
     assert s2.bridge is b1                     # second spawn callable was NOT used
     await reg.close_all()
+
+
 @pytest.mark.asyncio
 async def test_new_key_at_capacity_raises_when_none_reapable():
     reg = make_registry(max_sessions=1)
@@ -979,3 +981,5 @@ async def test_reap_keeps_live_attached_session():
     assert "tok" in reg._sessions
     assert b.closed is False
     await reg.close_all()
+
+

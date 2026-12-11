@@ -424,6 +424,7 @@ def test_runtime_with_zero_plugins_loaded_still_delegates_on_the_bundled_default
         if current is not None:
             _registry.restore_registration("default", current, previous)
 
+
 def test_first_use_default_never_outlives_a_later_disable(tmp_path, monkeypatch, recorded):
     """The first-use load of the bundled default is not a second, permanent registration: once
     ``delegation/default`` is disabled, the next delegation refuses even in the runtime that loaded it."""
@@ -509,3 +510,4 @@ def test_an_unavailable_replacement_default_falls_back_to_the_bundled_strategy(m
         current = _registry.snapshot_registration("default")
         if current is not None:
             _registry.restore_registration("default", current, previous)
+

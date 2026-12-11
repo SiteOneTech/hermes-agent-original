@@ -1395,6 +1395,8 @@ def test_sanitize_stubs_interrupted_first_occurrence_keeps_replay_pair():
     assert "Result unavailable" in out[2]["content"]
     # Replayed pair keeps the REAL result, not a stub.
     assert out[5]["content"] == "real result"
+
+
 # ── Bridged tool_call: wire-visible response name must echo the call name ──
 # Google matches functionResponse.name against functionCall.name and rejects a
 # mismatch with HTTP 400 INVALID_ARGUMENT. #72089 fixed this for the native

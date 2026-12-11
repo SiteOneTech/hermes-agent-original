@@ -127,6 +127,9 @@ def test_binary_payload_is_refused_but_prose_with_short_signature_prefix_passes(
     assert results[2]["error"] is None if "error" in results[2] else True
     assert results[2]["content"] == "BMW reviews are fine"
     assert results[3]["content"] == "# hi"
+
+
+
 def test_origin_error_page_keeps_its_error_and_stays_inside_the_budget():
     body = "\n".join(f"error page line {i}" for i in range(4000))
     results = [{"url": "https://example.com/forbidden", "content": body, "raw_content": body,
