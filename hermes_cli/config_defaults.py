@@ -782,7 +782,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         },
         "memory_query_rewrite": _aux(8, reasoning_effort=False),
         "tts_audio_tags": _aux(30),
-        "voice_chat": {**_aux(120), "reasoning_effort": "none"},  # agent/voice_turn_route.py; off = lowest valid
+        "voice_chat": _aux(120),  # agent/voice_turn_route.py; unset = session model and reasoning
         # Kanban: triage_specifier expands a Triage one-liner into a spec; kanban_decomposer a JSON graph.
         "triage_specifier": _aux(120),
         "kanban_decomposer": _aux(180),
@@ -832,7 +832,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "cli_multiline_shortcuts": True,
         # `hermes`/`hermes chat` launches "cli" (prompt_toolkit REPL) | "tui" (Ink); --cli, --tui, HERMES_TUI=1 win.
         # cli_layout = the REPL's look: "modern" (glyph rows, status under the composer) | "classic" (boxed panels).
-        "interface": "cli", "cli_layout": "modern",
+        "interface": "cli", "cli_layout": "modern", "answer_wrap": "word",  # answer_wrap: word | terminal (cli.mdx)
         # Native TUI uses the terminal's primary buffer and scrollback instead of the custom
         # alternate-screen viewport. Flags win: `--native` / `--tui-native` and `--cli`.
         "tui_native": False,

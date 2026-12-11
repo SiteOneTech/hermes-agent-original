@@ -154,6 +154,9 @@ class MessageEvent:
     # producer will not retry, so a restart drain runs this event instead of refusing it at the
     # drain gate or discarding it as a queued follow-up (#138123).
     _admitted_before_drain: bool = field(default=False, init=False, repr=False, compare=False)
+    # A drained admission's admitting raw message, for its adapter's per-row reply scope
+    # (``session_ingress._adapter_turn``); process-local, None for any row without one.
+    _admission_raw: Any = field(default=None, init=False, repr=False, compare=False)
     # Run-owned final presentation snapshot; never deserialized from ingress metadata.
     _notification_reply_muted: Optional[bool] = field(default=None, init=False, repr=False, compare=False)
     # The producer of this turn's input when Hermes produced it itself (``TURN_ORIGINS``), set by that
@@ -164,6 +167,9 @@ class MessageEvent:
     # for any other turn. Run-owned: never ingress metadata and never part of the admission envelope.
     _webhook_delivery_platforms: Optional[tuple[str, ...]] = field(
         default=None, init=False, repr=False, compare=False)
+    # ``(chat id, request id)`` an earlier build keyed this webhook delivery's receipt by (its unsigned
+    # id header), set by the webhook adapter; only a lookup key (``webhook_ingress._pre_upgrade_retry``).
+    _webhook_pre_upgrade_key: Optional[tuple[str, str]] = field(default=None, init=False, repr=False, compare=False)
     # When this process received the event (``timestamp`` may be the platform's clock). ``/mute``
     # judges a message by when it arrived, not when a text batch flushed it (``gateway.chat_mute``).
     # Init fields (keyword-only) so a ``dataclasses.replace`` copy (plugin rewrite, envelope) keeps it.
