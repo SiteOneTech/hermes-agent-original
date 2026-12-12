@@ -485,6 +485,7 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
     }
     errors: {
       elevenLabsNeedsKey: string
+      noSttProvider: string
       elevenLabsRejectedKey: string
       diskFull: string
       storageFailure: string
@@ -1036,6 +1037,7 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       minimizeToTrayUnavailable: string
       none: string
       noneParen: string
+      builtinEngine: string
       builtinOnly: string
       notSet: string
       commaSeparated: string
@@ -2339,11 +2341,18 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       debugShareDesc: string
       debugShareConfirm: string
       debugShareConfirmDesc: string
+      debugShareSend: string
       debugShareRunning: string
-      debugShareLinks: string
+      debugShareSent: string
+      debugShareSentDesc: string
+      debugShareViewLink: string
+      debugShareReference: string
       debugShareFailed: string
+      debugShareBackendTooOld: string
       copyLink: string
       linkCopied: string
+      copyId: string
+      idCopied: string
       curator: string
       curatorDesc: string
       curatorPaused: string
@@ -3797,6 +3806,8 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       smartDescription: string
       off: string
       offDescription: string
+      unread: string
+      unreadDescription: string
     }
     statusbar: {
       unknown: string
@@ -3853,6 +3864,7 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       toggleVersion: string
       toggleFreeTier: string
       toggleWorkspace: string
+      moreProjects: string
       cacheHitRateTitle: string
       tokensPerSecondTitle: string
       togglePlanUsage: string
